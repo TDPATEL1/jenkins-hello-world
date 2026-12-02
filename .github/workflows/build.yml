@@ -66,8 +66,8 @@ jobs:
       - name: Compile C Program
         run: gcc -Wall -Wextra hello.c -o a.out
 
-      - name: Run Hello World
-        run: ./a.out
+      - name: Test Hello World Output
+        run: bash tests/test_hello.sh
 
       - name: Prepare Artifact Package
         shell: bash
