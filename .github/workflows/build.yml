@@ -66,8 +66,26 @@ jobs:
       - name: Compile C Program
         run: gcc -Wall -Wextra hello.c -o a.out
 
-      - name: Run Hello World
-        run: ./a.out
+      - name: Test Hello World Output
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          OUTPUT=$(./a.out)
+
+          echo "Program Output:"
+          echo "$OUTPUT"
+
+          EXPECTED="Hello World!"
+
+          if [[ "$OUTPUT" == "$EXPECTED" ]]; then
+            echo "TEST PASSED: Hello World output is correct"
+          else
+            echo "TEST FAILED: Unexpected output"
+            echo "Expected: $EXPECTED"
+            echo "Actual: $OUTPUT"
+            exit 1
+          fi 
 
       - name: Prepare Artifact Package
         shell: bash
