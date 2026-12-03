@@ -7,9 +7,55 @@ on:
       - main
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
+
   build:
+    name: Build Application
     runs-on: self-hosted
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Check GCC
+        run: gcc --version
+
+      - name: Compile C Program
+        run: gcc -Wall -Wextra hello.c -o a.out
+
+      - name: Upload Compiled Executable
+        uses: actions/upload-artifact@v4
+        with:
+          name: compiled-application
+          path: a.out
+          retention-days: 1
+
+  test:
+    name: Automated Tests
+    runs-on: self-hosted
+    needs: build
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Download Compiled Executable
+        uses: actions/download-artifact@v4
+        with:
+          name: compiled-application
+
+      - name: Run Automated Tests
+        run: |
+          chmod +x tests/test_hello.sh
+          bash tests/test_hello.sh
+
+  package:
+    name: Package and Upload to JFrog
+    runs-on: self-hosted
+    needs: [build, test]
 
     env:
       JFROG_URL: ${{ secrets.JFROG_URL }}
@@ -21,6 +67,11 @@ jobs:
     steps:
       - name: Checkout Repository
         uses: actions/checkout@v4
+
+      - name: Download Compiled Executable
+        uses: actions/download-artifact@v4
+        with:
+          name: compiled-application
 
       - name: Build Metadata
         shell: bash
@@ -55,28 +106,12 @@ jobs:
             echo "ZIP_NAME=$ZIP_NAME"
           } >> "$GITHUB_ENV"
 
-          echo "Build Type: $BUILD_TYPE"
-          echo "Timestamp: $BUILD_TIMESTAMP"
-          echo "Commit: $COMMIT_FULL"
-          echo "Artifact: $ARTIFACT_NAME"
-
-      - name: Check GCC
-        run: gcc --version
-
-      - name: Compile C Program
-        run: gcc -Wall -Wextra hello.c -o a.out
-
-      - name: Test Hello World Output
-        run: bash tests/test_hello.sh
-
       - name: Prepare Artifact Package
         shell: bash
         run: |
           set -euo pipefail
 
-          rm -rf package
           mkdir -p package
-
           cp a.out "package/$ARTIFACT_NAME"
 
           cat > package/manifest.json <<EOF
@@ -87,8 +122,6 @@ jobs:
             }
           }
           EOF
-
-          test -s package/manifest.json
 
           python3 -c '
           import os
@@ -101,7 +134,6 @@ jobs:
               z.write("package/manifest.json", "manifest.json")
           '
 
-          echo "ZIP created: $ZIP_NAME"
           unzip -l "$ZIP_NAME"
 
       - name: Upload to Artifactory
@@ -118,7 +150,4 @@ jobs:
 
           echo "ZIP uploaded successfully!"
           echo "Uploaded path: ${REPO}/${ARTIFACT_FOLDER}/${ZIP_NAME}"
-
-      - name: Build Success
-        run: echo "GitHub Actions build and JFrog upload completed successfully!"
 
