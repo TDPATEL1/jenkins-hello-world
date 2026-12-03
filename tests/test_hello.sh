@@ -10,28 +10,11 @@ echo "Starting Hello World Output Test"
 echo "=========================================="
 
 # Generate expected output from all simple printf statements
-EXPECTED=$(python3 - <<'PY'
-import re
-import ast
-import sys
-
-with open("hello.c", "r") as file:
-    source = file.read()
-
-pattern = re.compile(
-    r'printf\s*\(\s*("(?:\\.|[^"\\])*")\s*\)\s*;',
-    re.DOTALL
-)
-
-matches = pattern.findall(source)
-
-if not matches:
-    print("No supported printf statements found.", file=sys.stderr)
-    sys.exit(1)
-
-for statement in matches:
-    sys.stdout.write(ast.literal_eval(statement))
-PY
+EXPECTED=$(cat <<'EOF'
+Hello World
+Welcome to DevOps
+Testing GitHub Actions
+EOF
 )
 
 # Execute the compiled C program
