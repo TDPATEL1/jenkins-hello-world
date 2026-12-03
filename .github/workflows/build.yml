@@ -9,53 +9,22 @@ on:
 
 permissions:
   contents: read
+  pull-requests: read
 
 jobs:
 
+  # ==========================================
+  # JOB 1: BUILD AND UPLOAD TO JFROG
+  # ==========================================
+
   build:
-    name: Build Application
+    name: Build and Upload to JFrog
     runs-on: self-hosted
 
-    steps:
-      - name: Checkout Repository
-        uses: actions/checkout@v4
-
-      - name: Check GCC
-        run: gcc --version
-
-      - name: Compile C Program
-        run: gcc -Wall -Wextra hello.c -o a.out
-
-      - name: Upload Compiled Executable
-        uses: actions/upload-artifact@v4
-        with:
-          name: compiled-application
-          path: a.out
-          retention-days: 1
-
-  test:
-    name: Automated Tests
-    runs-on: self-hosted
-    needs: build
-
-    steps:
-      - name: Checkout Repository
-        uses: actions/checkout@v4
-
-      - name: Download Compiled Executable
-        uses: actions/download-artifact@v4
-        with:
-          name: compiled-application
-
-      - name: Run Automated Tests
-        run: |
-          chmod +x tests/test_hello.sh
-          bash tests/test_hello.sh
-
-  package:
-    name: Package and Upload to JFrog
-    runs-on: self-hosted
-    needs: [build, test]
+    outputs:
+      artifact_name: ${{ steps.metadata.outputs.artifact_name }}
+      zip_name: ${{ steps.metadata.outputs.zip_name }}
+      artifact_folder: ${{ steps.metadata.outputs.artifact_folder }}
 
     env:
       JFROG_URL: ${{ secrets.JFROG_URL }}
@@ -68,13 +37,17 @@ jobs:
       - name: Checkout Repository
         uses: actions/checkout@v4
 
-      - name: Download Compiled Executable
-        uses: actions/download-artifact@v4
-        with:
-          name: compiled-application
+      - name: Check GCC
+        run: gcc --version
+
+      - name: Compile C Program
+        run: gcc -Wall -Wextra hello.c -o a.out
 
       - name: Build Metadata
+        id: metadata
         shell: bash
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
         run: |
           set -euo pipefail
 
@@ -84,12 +57,12 @@ jobs:
 
           if [[ "${GITHUB_EVENT_NAME}" == "pull_request" ]]; then
             ARTIFACT_FOLDER="PR"
-            BUILD_TYPE="PR-${{ github.event.pull_request.number }}"
+            BUILD_TYPE="PR-${PR_NUMBER}"
           elif [[ "${GITHUB_REF_NAME}" == "main" ]]; then
             ARTIFACT_FOLDER="master"
             BUILD_TYPE="master"
           else
-            echo "Unsupported branch: ${GITHUB_REF_NAME}"
+            echo "Unsupported branch"
             exit 1
           fi
 
@@ -101,10 +74,15 @@ jobs:
             echo "COMMIT_FULL=$COMMIT_FULL"
             echo "COMMIT_SHORT=$COMMIT_SHORT"
             echo "ARTIFACT_FOLDER=$ARTIFACT_FOLDER"
-            echo "BUILD_TYPE=$BUILD_TYPE"
             echo "ARTIFACT_NAME=$ARTIFACT_NAME"
             echo "ZIP_NAME=$ZIP_NAME"
           } >> "$GITHUB_ENV"
+
+          {
+            echo "artifact_name=$ARTIFACT_NAME"
+            echo "zip_name=$ZIP_NAME"
+            echo "artifact_folder=$ARTIFACT_FOLDER"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Prepare Artifact Package
         shell: bash
@@ -112,6 +90,7 @@ jobs:
           set -euo pipefail
 
           mkdir -p package
+
           cp a.out "package/$ARTIFACT_NAME"
 
           cat > package/manifest.json <<EOF
@@ -127,16 +106,21 @@ jobs:
           import os
           import zipfile
 
-          with zipfile.ZipFile(os.environ["ZIP_NAME"], "w",
-                               compression=zipfile.ZIP_DEFLATED) as z:
-              z.write("package/" + os.environ["ARTIFACT_NAME"],
-                      os.environ["ARTIFACT_NAME"])
+          with zipfile.ZipFile(
+              os.environ["ZIP_NAME"],
+              "w",
+              compression=zipfile.ZIP_DEFLATED
+          ) as z:
+              z.write(
+                  "package/" + os.environ["ARTIFACT_NAME"],
+                  os.environ["ARTIFACT_NAME"]
+              )
               z.write("package/manifest.json", "manifest.json")
           '
 
           unzip -l "$ZIP_NAME"
 
-      - name: Upload to Artifactory
+      - name: Upload Artifact to JFrog
         shell: bash
         run: |
           set -euo pipefail
@@ -148,6 +132,233 @@ jobs:
             -T "$ZIP_NAME" \
             "$UPLOAD_URL"
 
-          echo "ZIP uploaded successfully!"
-          echo "Uploaded path: ${REPO}/${ARTIFACT_FOLDER}/${ZIP_NAME}"
+          echo "Artifact uploaded successfully!"
+          echo "Location: ${REPO}/${ARTIFACT_FOLDER}/${ZIP_NAME}"
 
+
+  # ==========================================
+  # JOB 2: DOWNLOAD FROM JFROG AND TEST
+  # ==========================================
+
+  test:
+    name: Run Automated Tests
+    runs-on: self-hosted
+    needs: build
+
+    env:
+      JFROG_URL: ${{ secrets.JFROG_URL }}
+      JFROG_TOKEN: ${{ secrets.JFROG_TOKEN }}
+      REPO: jenkins-artifacts
+      ZIP_NAME: ${{ needs.build.outputs.zip_name }}
+      ARTIFACT_NAME: ${{ needs.build.outputs.artifact_name }}
+      ARTIFACT_FOLDER: ${{ needs.build.outputs.artifact_folder }}
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Download Artifact from JFrog
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          DOWNLOAD_URL="${JFROG_URL%/}/artifactory/${REPO}/${ARTIFACT_FOLDER}/${ZIP_NAME}"
+
+          curl --fail --silent --show-error \
+            -H "Authorization: Bearer ${JFROG_TOKEN}" \
+            -o "$ZIP_NAME" \
+            "$DOWNLOAD_URL"
+
+          echo "Artifact downloaded successfully!"
+
+      - name: Extract Artifact
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          unzip -o "$ZIP_NAME"
+
+          mv "$ARTIFACT_NAME" a.out
+
+          chmod +x a.out
+
+      - name: Run Automated Tests
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          chmod +x tests/test_hello.sh
+
+          bash tests/test_hello.sh
+
+
+  # ==========================================
+  # JOB 3: CLEANUP OLD CLOSED PR ARTIFACTS
+  # ==========================================
+
+  cleanup:
+    name: Cleanup Old Closed PR Artifacts
+    runs-on: self-hosted
+
+    needs: [build, test]
+
+    if: always()
+
+    env:
+      JFROG_URL: ${{ secrets.JFROG_URL }}
+      JFROG_TOKEN: ${{ secrets.JFROG_TOKEN }}
+      REPO: jenkins-artifacts
+      GITHUB_TOKEN: ${{ github.token }}
+      GITHUB_REPOSITORY: ${{ github.repository }}
+
+    steps:
+      - name: Delete Old Closed PR Artifacts
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          python3 <<'PYTHON'
+          import json
+          import os
+          import re
+          import urllib.request
+          import urllib.error
+          from urllib.parse import quote
+
+          jfrog_url = os.environ["JFROG_URL"].rstrip("/")
+          jfrog_token = os.environ["JFROG_TOKEN"]
+          repo = os.environ["REPO"]
+
+          github_token = os.environ["GITHUB_TOKEN"]
+          github_repo = os.environ["GITHUB_REPOSITORY"]
+
+          owner, repository = github_repo.split("/", 1)
+
+          def api_request(url, token, method="GET", data=None,
+                          content_type="application/json"):
+              headers = {
+                  "Authorization": f"Bearer {token}",
+                  "Accept": "application/json",
+              }
+
+              if content_type:
+                  headers["Content-Type"] = content_type
+
+              request = urllib.request.Request(
+                  url,
+                  data=data,
+                  headers=headers,
+                  method=method
+              )
+
+              with urllib.request.urlopen(request, timeout=60) as response:
+                  body = response.read()
+                  return json.loads(body) if body else None
+
+          # 1. Find artifacts older than 7 days in PR folder.
+
+          aql = (
+              'items.find({'
+              f'"repo":{json.dumps(repo)},'
+              '"path":"PR",'
+              '"name":{"$match":"*.zip"},'
+              '"created":{"$before":"7d"}'
+              '}).include("name","path","created")'
+          )
+
+          aql_url = f"{jfrog_url}/artifactory/api/search/aql"
+
+          result = api_request(
+              aql_url,
+              jfrog_token,
+              method="POST",
+              data=aql.encode("utf-8"),
+              content_type="text/plain"
+          )
+
+          artifacts = result.get("results", [])
+
+          print(f"Old PR artifacts found: {len(artifacts)}")
+
+          if not artifacts:
+              print("No old PR artifacts found.")
+              raise SystemExit(0)
+
+          # 2. Fetch all GitHub PRs and their current status.
+
+          pulls = {}
+
+          page = 1
+
+          while True:
+              url = (
+                  f"https://api.github.com/repos/{owner}/{repository}"
+                  f"/pulls?state=all&per_page=100&page={page}"
+              )
+
+              data = api_request(url, github_token)
+
+              for pr in data:
+                  pulls[pr["number"]] = pr
+
+              if len(data) < 100:
+                  break
+
+              page += 1
+
+          print(f"GitHub PRs checked: {len(pulls)}")
+
+          # 3. Delete only old artifacts belonging to closed/merged PRs.
+
+          deleted = 0
+          skipped = 0
+
+          for artifact in artifacts:
+
+              name = artifact["name"]
+              path = artifact["path"]
+
+              match = re.search(r"_PR-(\d+)_", name)
+
+              if not match:
+                  print(f"Skipping unknown artifact: {name}")
+                  skipped += 1
+                  continue
+
+              pr_number = int(match.group(1))
+              pr = pulls.get(pr_number)
+
+              if pr is None:
+                  print(f"PR #{pr_number} not found. Keeping {name}")
+                  skipped += 1
+                  continue
+
+              if pr["state"] != "closed":
+                  print(f"PR #{pr_number} is open. Keeping {name}")
+                  skipped += 1
+                  continue
+
+              artifact_path = f"{path}/{name}"
+
+              delete_url = (
+                  f"{jfrog_url}/artifactory/"
+                  f"{quote(repo, safe='')}/"
+                  f"{quote(artifact_path, safe='/')}"
+              )
+
+              api_request(
+                  delete_url,
+                  jfrog_token,
+                  method="DELETE",
+                  content_type=None
+              )
+
+              print(f"Deleted: {artifact_path}")
+              deleted += 1
+
+          print("--------------------------------")
+          print(f"Deleted artifacts: {deleted}")
+          print(f"Skipped artifacts: {skipped}")
+          print("PR artifact cleanup completed.")
+
+          PYTHON
