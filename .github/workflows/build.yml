@@ -14,11 +14,11 @@ permissions:
 jobs:
 
   # ==========================================
-  # JOB 1: BUILD AND UPLOAD TO JFROG
+  # JOB 1: BUILD C PROGRAM AND CREATE PACKAGE
   # ==========================================
 
   build:
-    name: Build and Upload to JFrog
+    name: Build C Program
     runs-on: self-hosted
 
     outputs:
@@ -27,9 +27,6 @@ jobs:
       artifact_folder: ${{ steps.metadata.outputs.artifact_folder }}
 
     env:
-      JFROG_URL: ${{ secrets.JFROG_URL }}
-      JFROG_TOKEN: ${{ secrets.JFROG_TOKEN }}
-      REPO: jenkins-artifacts
       VERSION: 1.0.0.3
       GIT_REPO_NAME: Jenkins-hello-world
 
@@ -72,7 +69,6 @@ jobs:
           {
             echo "BUILD_TIMESTAMP=$BUILD_TIMESTAMP"
             echo "COMMIT_FULL=$COMMIT_FULL"
-            echo "COMMIT_SHORT=$COMMIT_SHORT"
             echo "ARTIFACT_FOLDER=$ARTIFACT_FOLDER"
             echo "ARTIFACT_NAME=$ARTIFACT_NAME"
             echo "ZIP_NAME=$ZIP_NAME"
@@ -120,6 +116,37 @@ jobs:
 
           unzip -l "$ZIP_NAME"
 
+      - name: Upload Package for Next Job
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-package
+          path: ${{ steps.metadata.outputs.zip_name }}
+          if-no-files-found: error
+          retention-days: 1
+
+
+  # ==========================================
+  # JOB 2: UPLOAD PACKAGE TO JFROG
+  # ==========================================
+
+  upload:
+    name: Upload Artifact to JFrog
+    runs-on: self-hosted
+    needs: build
+
+    env:
+      JFROG_URL: ${{ secrets.JFROG_URL }}
+      JFROG_TOKEN: ${{ secrets.JFROG_TOKEN }}
+      REPO: jenkins-artifacts
+      ZIP_NAME: ${{ needs.build.outputs.zip_name }}
+      ARTIFACT_FOLDER: ${{ needs.build.outputs.artifact_folder }}
+
+    steps:
+      - name: Download Build Package
+        uses: actions/download-artifact@v4
+        with:
+          name: build-package
+
       - name: Upload Artifact to JFrog
         shell: bash
         run: |
@@ -137,13 +164,13 @@ jobs:
 
 
   # ==========================================
-  # JOB 2: DOWNLOAD FROM JFROG AND TEST
+  # JOB 3: DOWNLOAD FROM JFROG AND TEST
   # ==========================================
 
   test:
-    name: Run Automated Tests
+    name: Download and Run Automated Tests
     runs-on: self-hosted
-    needs: build
+    needs: [build, upload]
 
     env:
       JFROG_URL: ${{ secrets.JFROG_URL }}
@@ -193,14 +220,14 @@ jobs:
 
 
   # ==========================================
-  # JOB 3: CLEANUP OLD CLOSED PR ARTIFACTS
+  # JOB 4: CLEANUP OLD CLOSED PR ARTIFACTS
   # ==========================================
 
   cleanup:
     name: Cleanup Old Closed PR Artifacts
     runs-on: self-hosted
 
-    needs: [build, test]
+    needs: [build, upload, test]
 
     if: always()
 
@@ -236,6 +263,7 @@ jobs:
 
           def api_request(url, token, method="GET", data=None,
                           content_type="application/json"):
+
               headers = {
                   "Authorization": f"Bearer {token}",
                   "Accept": "application/json",
@@ -308,7 +336,7 @@ jobs:
 
           print(f"GitHub PRs checked: {len(pulls)}")
 
-          # 3. Delete only old artifacts belonging to closed/merged PRs.
+          # 3. Delete only old artifacts belonging to closed PRs.
 
           deleted = 0
           skipped = 0
