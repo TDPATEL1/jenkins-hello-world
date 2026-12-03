@@ -141,7 +141,7 @@ jobs:
   # ==========================================
 
   test:
-    name: Download and Run Automated Tests
+    name: Run Automated Tests
     runs-on: self-hosted
     needs: build
 
