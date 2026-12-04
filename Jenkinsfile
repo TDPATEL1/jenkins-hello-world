@@ -55,33 +55,34 @@ pipeline {
                     }
                 }
 
-                stage('Check PR Test Setting') {
-                    when {
-                        expression { return env.CHANGE_ID != null }
-                    }
-                    steps {
-                        script {
-                            // Replace github-pat with your actual
-                            // Jenkins GitHub token credential ID.
-                            withCredentials([
-                                string(
-                                    credentialsId: 'github-pat',
-                                    variable: 'GITHUB_TOKEN'
-                                )
-                            ]) {
-                                env.RUN_TEST = sh(
-                                    script: '''
-                                        set -eu
+                
+stage('Check PR Test Setting') {
+    when {
+        expression { return env.CHANGE_ID != null }
+    }
 
-                                        API_URL=$(printf '%s' "$CHANGE_URL" |
-                                          sed -E 's#^https://github.com/([^/]+)/([^/]+)/pull/([0-9]+)/?.*$#https://api.github.com/repos/\\1/\\2/pulls/\\3#')
+    steps {
+        script {
+            withCredentials([
+                usernamePassword(
+                    credentialsId: 'github-pat',
+                    usernameVariable: 'GITHUB_USERNAME',
+                    passwordVariable: 'GITHUB_TOKEN'
+                )
+            ]) {
+                env.RUN_TEST = sh(
+                    script: '''
+                        set -eu
 
-                                        curl --fail --silent --show-error \
-                                          -H "Authorization: Bearer $GITHUB_TOKEN" \
-                                          -H "Accept: application/vnd.github+json" \
-                                          "$API_URL" > pr.json
+                        API_URL=$(printf '%s' "$CHANGE_URL" |
+                          sed -E 's#^https://github.com/([^/]+)/([^/]+)/pull/([0-9]+)/?.*$#https://api.github.com/repos/\\1/\\2/pulls/\\3#')
 
-                                        python3 - <<'PY'
+                        curl --fail --silent --show-error \
+                          -H "Authorization: Bearer $GITHUB_TOKEN" \
+                          -H "Accept: application/vnd.github+json" \
+                          "$API_URL" > pr.json
+
+                        python3 - <<'PY'
 import json
 
 with open("pr.json") as f:
@@ -89,15 +90,16 @@ with open("pr.json") as f:
 
 print("false" if "RUN_TEST=false" in body else "true")
 PY
-                                    ''',
-                                    returnStdout: true
-                                ).trim()
-                            }
+                    ''',
+                    returnStdout: true
+                ).trim()
+            }
 
-                            echo "RUN_TEST: ${env.RUN_TEST}"
-                        }
-                    }
-                }
+            echo "RUN_TEST: ${env.RUN_TEST}"
+        }
+    }
+}
+
 
                 stage('Compile C Program') {
                     steps {
