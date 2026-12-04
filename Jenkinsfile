@@ -7,88 +7,120 @@ pipeline {
         REPO = 'jenkins-artifacts'
         VERSION = '1.0.0.3'
         GIT_REPO_NAME = 'Jenkins-hello-world'
+        RUN_TEST = 'true'
     }
 
     stages {
 
-        stage('Build Metadata') {
-            steps {
-                script {
-                    // Generate build timestamp in IST
-                    env.BUILD_TIMESTAMP = sh(
-                        script: "TZ=Asia/Kolkata date '+%Y.%m.%d_%H.%M'",
-                        returnStdout: true
-                    ).trim()
+        // ==========================================
+        // JOB 1: BUILD
+        // ==========================================
 
-                    // Get full and short commit hash
-                    env.COMMIT_FULL = sh(
-                        script: 'git rev-parse HEAD',
-                        returnStdout: true
-                    ).trim()
+        stage('Build') {
+            stages {
 
-                    env.COMMIT_SHORT = env.COMMIT_FULL.take(7)
+                stage('Build Metadata') {
+                    steps {
+                        script {
+                            env.BUILD_TIMESTAMP = sh(
+                                script: "TZ=Asia/Kolkata date '+%Y.%m.%d_%H.%M'",
+                                returnStdout: true
+                            ).trim()
 
-                    // Identify branch or Pull Request
-                    if (env.CHANGE_ID) {
-                        env.ARTIFACT_FOLDER = 'PR'
-                        env.BUILD_TYPE = "PR-${env.CHANGE_ID}"
-                    } else if (env.BRANCH_NAME == 'main') {
-                        env.ARTIFACT_FOLDER = 'master'
-                        env.BUILD_TYPE = 'master'
-                    } else {
-                        error("Unsupported branch: ${env.BRANCH_NAME}")
+                            env.COMMIT_FULL = sh(
+                                script: 'git rev-parse HEAD',
+                                returnStdout: true
+                            ).trim()
+
+                            env.COMMIT_SHORT = env.COMMIT_FULL.take(7)
+
+                            if (env.CHANGE_ID) {
+                                env.ARTIFACT_FOLDER = 'PR'
+                                env.BUILD_TYPE = "PR-${env.CHANGE_ID}"
+                            } else if (env.BRANCH_NAME == 'main') {
+                                env.ARTIFACT_FOLDER = 'master'
+                                env.BUILD_TYPE = 'master'
+                            } else {
+                                error("Unsupported branch: ${env.BRANCH_NAME}")
+                            }
+
+                            env.ARTIFACT_NAME =
+                                "${env.VERSION}_${env.BUILD_TYPE}_${env.BUILD_TIMESTAMP}_${env.COMMIT_SHORT}"
+
+                            env.ZIP_NAME = "${env.ARTIFACT_NAME}.zip"
+
+                            echo "Artifact: ${env.ZIP_NAME}"
+                            echo "Folder: ${env.ARTIFACT_FOLDER}"
+                        }
                     }
-
-                    // Generate artifact names
-                    env.ARTIFACT_NAME =
-                        "${env.VERSION}_${env.BUILD_TYPE}_${env.BUILD_TIMESTAMP}_${env.COMMIT_SHORT}"
-
-                    env.ZIP_NAME = "${env.ARTIFACT_NAME}.zip"
-
-                    echo "Branch: ${env.BRANCH_NAME}"
-                    echo "Build Type: ${env.BUILD_TYPE}"
-                    echo "Full Commit: ${env.COMMIT_FULL}"
-                    echo "Short Commit: ${env.COMMIT_SHORT}"
-                    echo "Timestamp: ${env.BUILD_TIMESTAMP}"
-                    echo "Artifact: ${env.ARTIFACT_NAME}"
-                    echo "ZIP: ${env.ZIP_NAME}"
-                    echo "Folder: ${env.ARTIFACT_FOLDER}"
                 }
-            }
-        }
 
-        stage('Check GCC') {
-            steps {
-                sh 'gcc --version'
-            }
-        }
+                stage('Check PR Test Setting') {
+                    when {
+                        expression { return env.CHANGE_ID != null }
+                    }
+                    steps {
+                        script {
+                            // Replace github-pat with your actual
+                            // Jenkins GitHub token credential ID.
+                            withCredentials([
+                                string(
+                                    credentialsId: 'github-pat',
+                                    variable: 'GITHUB_TOKEN'
+                                )
+                            ]) {
+                                env.RUN_TEST = sh(
+                                    script: '''
+                                        set -eu
 
-        stage('Compile C Program') {
-            steps {
-                sh 'gcc hello.c -o a.out'
-            }
-        }
+                                        API_URL=$(printf '%s' "$CHANGE_URL" |
+                                          sed -E 's#^https://github.com/([^/]+)/([^/]+)/pull/([0-9]+)/?.*$#https://api.github.com/repos/\\1/\\2/pulls/\\3#')
 
-        stage('Run Hello World') {
-            steps {
-                sh './a.out'
-            }
-        }
+                                        curl --fail --silent --show-error \
+                                          -H "Authorization: Bearer $GITHUB_TOKEN" \
+                                          -H "Accept: application/vnd.github+json" \
+                                          "$API_URL" > pr.json
 
-        stage('Prepare Artifact Package') {
-            steps {
-                sh '''
-                    set -eu
+                                        python3 - <<'PY'
+import json
 
-                    # Create a clean packaging directory
-                    rm -rf package
-                    mkdir -p package
+with open("pr.json") as f:
+    body = json.load(f).get("body") or ""
 
-                    # Rename executable using artifact name
-                    cp a.out "package/$ARTIFACT_NAME"
+print("false" if "RUN_TEST=false" in body else "true")
+PY
+                                    ''',
+                                    returnStdout: true
+                                ).trim()
+                            }
 
-                    # Generate manifest.json
-                    cat > package/manifest.json <<EOF
+                            echo "RUN_TEST: ${env.RUN_TEST}"
+                        }
+                    }
+                }
+
+                stage('Compile C Program') {
+                    steps {
+                        sh '''
+                            set -eu
+                            gcc --version
+                            gcc hello.c -o a.out
+                            ./a.out
+                        '''
+                    }
+                }
+
+                stage('Prepare Artifact Package') {
+                    steps {
+                        sh '''
+                            set -eu
+
+                            rm -rf package
+                            mkdir -p package
+
+                            cp a.out "package/$ARTIFACT_NAME"
+
+                            cat > package/manifest.json <<EOF
 {
     "timestamp": "$BUILD_TIMESTAMP",
     "$GIT_REPO_NAME": {
@@ -97,22 +129,26 @@ pipeline {
 }
 EOF
 
-                    # Verify manifest was generated
-                    test -s package/manifest.json
+                            test -s package/manifest.json
 
-                    # Create ZIP containing exactly two files
-                    cd package
-                    jar --create --file "../$ZIP_NAME" "$ARTIFACT_NAME" manifest.json
-                    cd ..
+                            cd package
+                            jar --create --file "../$ZIP_NAME" \
+                                "$ARTIFACT_NAME" manifest.json
+                            cd ..
 
-                    echo "ZIP package created: $ZIP_NAME"
-                    echo "Package contents:"
-                    jar --list --file "$ZIP_NAME"
-                '''
+                            echo "Package contents:"
+                            jar --list --file "$ZIP_NAME"
+                        '''
+                    }
+                }
             }
         }
 
-        stage('Upload to Artifactory') {
+        // ==========================================
+        // JOB 2: UPLOAD TO JFROG
+        // ==========================================
+
+        stage('Upload to JFrog') {
             steps {
                 withCredentials([
                     usernamePassword(
@@ -129,26 +165,94 @@ EOF
                           -T "$ZIP_NAME" \
                           "$ARTIFACTORY_URL/$REPO/$ARTIFACT_FOLDER/$ZIP_NAME"
 
-                        echo "ZIP uploaded successfully!"
+                        echo "Artifact uploaded successfully!"
                     '''
                 }
             }
         }
 
-        stage('Success') {
-            steps {
-                echo "Build completed successfully!"
-                echo "Uploaded ZIP: ${env.ARTIFACT_FOLDER}/${env.ZIP_NAME}"
-                echo "Executable: ${env.ARTIFACT_NAME}"
-                echo "Manifest: manifest.json"
-                echo "Full Commit: ${env.COMMIT_FULL}"
+        // ==========================================
+        // JOB 3: AUTOMATED TESTS
+        // ==========================================
+
+        stage('Automated Tests') {
+
+            when {
+                expression {
+                    return env.RUN_TEST != 'false'
+                }
+            }
+
+            stages {
+
+                stage('Download Artifact from JFrog') {
+                    steps {
+                        withCredentials([
+                            usernamePassword(
+                                credentialsId: 'artifactory-creds',
+                                usernameVariable: 'ART_USER',
+                                passwordVariable: 'ART_PASS'
+                            )
+                        ]) {
+                            sh '''
+                                set -eu
+
+                                DOWNLOAD_URL="$ARTIFACTORY_URL/$REPO/$ARTIFACT_FOLDER/$ZIP_NAME"
+
+                                curl --fail --silent --show-error \
+                                  -u "$ART_USER:$ART_PASS" \
+                                  -o "$ZIP_NAME" \
+                                  "$DOWNLOAD_URL"
+
+                                echo "Artifact downloaded successfully!"
+                            '''
+                        }
+                    }
+                }
+
+                stage('Extract Artifact') {
+                    steps {
+                        sh '''
+                            set -eu
+
+                            rm -rf test-package
+                            mkdir -p test-package
+
+                            unzip -o "$ZIP_NAME" -d test-package
+
+                            mv "test-package/$ARTIFACT_NAME" a.out
+
+                            chmod +x a.out
+                        '''
+                    }
+                }
+
+                stage('Run Automated Tests') {
+                    steps {
+                        sh '''
+                            set -eu
+
+                            chmod +x tests/test_hello.sh
+
+                            bash tests/test_hello.sh
+                        '''
+                    }
+                }
             }
         }
     }
 
     post {
         always {
-            echo "Jenkins build finished: ${currentBuild.currentResult}"
+            echo "Jenkins pipeline finished: ${currentBuild.currentResult}"
+        }
+
+        success {
+            echo "Pipeline completed successfully!"
+        }
+
+        failure {
+            echo "Pipeline failed. Check the stage logs."
         }
     }
 }
