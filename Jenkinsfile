@@ -56,6 +56,7 @@ pipeline {
                 }
 
                 
+
 stage('Check PR Test Setting') {
     when {
         expression { return env.CHANGE_ID != null }
@@ -70,7 +71,8 @@ stage('Check PR Test Setting') {
                     passwordVariable: 'GITHUB_TOKEN'
                 )
             ]) {
-                env.RUN_TEST = sh(
+
+                def prJson = sh(
                     script: '''
                         set -eu
 
@@ -80,25 +82,27 @@ stage('Check PR Test Setting') {
                         curl --fail --silent --show-error \
                           -H "Authorization: Bearer $GITHUB_TOKEN" \
                           -H "Accept: application/vnd.github+json" \
-                          "$API_URL" > pr.json
-
-                        python3 - <<'PY'
-import json
-
-with open("pr.json") as f:
-    body = json.load(f).get("body") or ""
-
-print("false" if "RUN_TEST=false" in body else "true")
-PY
+                          "$API_URL"
                     ''',
                     returnStdout: true
                 ).trim()
-            }
 
-            echo "RUN_TEST: ${env.RUN_TEST}"
+                // Parse GitHub API response using Groovy
+                def prData = new groovy.json.JsonSlurperClassic().parseText(prJson)
+
+                def prDescription = prData.body ?: ''
+
+                // Check PR description
+                env.RUN_TEST = prDescription.contains('RUN_TEST=false') ?
+                    'false' : 'true'
+
+                echo "PR Number: ${env.CHANGE_ID}"
+                echo "RUN_TEST: ${env.RUN_TEST}"
+            }
         }
     }
 }
+
 
 
                 stage('Compile C Program') {
