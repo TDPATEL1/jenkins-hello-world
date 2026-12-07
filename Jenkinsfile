@@ -19,6 +19,10 @@ pipeline {
         stage('Build') {
             stages {
 
+                // ----------------------------------
+                // 1. Build Metadata
+                // ----------------------------------
+
                 stage('Build Metadata') {
                     steps {
                         script {
@@ -37,9 +41,11 @@ pipeline {
                             if (env.CHANGE_ID) {
                                 env.ARTIFACT_FOLDER = 'PR'
                                 env.BUILD_TYPE = "PR-${env.CHANGE_ID}"
+
                             } else if (env.BRANCH_NAME == 'main') {
                                 env.ARTIFACT_FOLDER = 'master'
                                 env.BUILD_TYPE = 'master'
+
                             } else {
                                 error("Unsupported branch: ${env.BRANCH_NAME}")
                             }
@@ -55,65 +61,82 @@ pipeline {
                     }
                 }
 
-                
+                // ----------------------------------
+                // 2. Check PR Test Setting
+                // ----------------------------------
 
+                stage('Check PR Test Setting') {
+                    when {
+                        expression {
+                            return env.CHANGE_ID != null
+                        }
+                    }
 
-stage('Check PR Test Setting') {
-    when {
-        expression { return env.CHANGE_ID != null }
-    }
+                    steps {
+                        script {
+                            withCredentials([
+                                usernamePassword(
+                                    credentialsId: 'github-pat',
+                                    usernameVariable: 'GITHUB_USERNAME',
+                                    passwordVariable: 'GITHUB_TOKEN'
+                                )
+                            ]) {
 
-    steps {
-        script {
-            withCredentials([
-                usernamePassword(
-                    credentialsId: 'github-pat',
-                    usernameVariable: 'GITHUB_USERNAME',
-                    passwordVariable: 'GITHUB_TOKEN'
-                )
-            ]) {
+                                env.RUN_TEST = sh(
+                                    script: '''
+                                        set -eu
 
-                env.RUN_TEST = sh(
-                    script: '''
-                        set -eu
+                                        API_URL=$(printf '%s' "$CHANGE_URL" |
+                                            sed -E 's#^https://github.com/([^/]+)/([^/]+)/pull/([0-9]+)/?.*$#https://api.github.com/repos/\\1/\\2/pulls/\\3#'
+                                        )
 
-                        API_URL=$(printf '%s' "$CHANGE_URL" |
-                          sed -E 's#^https://github.com/([^/]+)/([^/]+)/pull/([0-9]+)/?.*$#https://api.github.com/repos/\\1/\\2/pulls/\\3#')
+                                        curl --fail --silent --show-error \
+                                            -H "Authorization: Bearer $GITHUB_TOKEN" \
+                                            -H "Accept: application/vnd.github+json" \
+                                            "$API_URL" \
+                                            -o pr.json
 
-                        curl --fail --silent --show-error \
-                          -H "Authorization: Bearer $GITHUB_TOKEN" \
-                          -H "Accept: application/vnd.github+json" \
-                          "$API_URL" -o pr.json
+                                        python3 -c '
+import json
 
-                        if grep -Fq -- 'RUN_TEST=false' pr.json; then
-                            echo "false"
-                        else
-                            echo "true"
-                        fi
-                    ''',
-                    returnStdout: true
-                ).trim()
-            }
+with open("pr.json", "r") as file:
+    pr = json.load(file)
 
-            echo "PR Number: ${env.CHANGE_ID}"
-            echo "RUN_TEST: ${env.RUN_TEST}"
-        }
-    }
-}
+body = pr.get("body") or ""
 
+print("false" if "RUN_TEST=false" in body else "true")
+'
+                                    ''',
+                                    returnStdout: true
+                                ).trim()
+                            }
 
+                            echo "PR Number: ${env.CHANGE_ID}"
+                            echo "RUN_TEST: ${env.RUN_TEST}"
+                        }
+                    }
+                }
 
+                // ----------------------------------
+                // 3. Compile C Program
+                // ----------------------------------
 
                 stage('Compile C Program') {
                     steps {
                         sh '''
                             set -eu
+
                             gcc --version
                             gcc hello.c -o a.out
+
                             ./a.out
                         '''
                     }
                 }
+
+                // ----------------------------------
+                // 4. Prepare Artifact Package
+                // ----------------------------------
 
                 stage('Prepare Artifact Package') {
                     steps {
@@ -137,8 +160,10 @@ EOF
                             test -s package/manifest.json
 
                             cd package
+
                             jar --create --file "../$ZIP_NAME" \
                                 "$ARTIFACT_NAME" manifest.json
+
                             cd ..
 
                             echo "Package contents:"
@@ -166,9 +191,9 @@ EOF
                         set -eu
 
                         curl --fail --silent --show-error \
-                          -u "$ART_USER:$ART_PASS" \
-                          -T "$ZIP_NAME" \
-                          "$ARTIFACTORY_URL/$REPO/$ARTIFACT_FOLDER/$ZIP_NAME"
+                            -u "$ART_USER:$ART_PASS" \
+                            -T "$ZIP_NAME" \
+                            "$ARTIFACTORY_URL/$REPO/$ARTIFACT_FOLDER/$ZIP_NAME"
 
                         echo "Artifact uploaded successfully!"
                     '''
@@ -181,7 +206,6 @@ EOF
         // ==========================================
 
         stage('Automated Tests') {
-
             when {
                 expression {
                     return env.RUN_TEST != 'false'
@@ -189,6 +213,10 @@ EOF
             }
 
             stages {
+
+                // ----------------------------------
+                // 1. Download Artifact from JFrog
+                // ----------------------------------
 
                 stage('Download Artifact from JFrog') {
                     steps {
@@ -205,15 +233,19 @@ EOF
                                 DOWNLOAD_URL="$ARTIFACTORY_URL/$REPO/$ARTIFACT_FOLDER/$ZIP_NAME"
 
                                 curl --fail --silent --show-error \
-                                  -u "$ART_USER:$ART_PASS" \
-                                  -o "$ZIP_NAME" \
-                                  "$DOWNLOAD_URL"
+                                    -u "$ART_USER:$ART_PASS" \
+                                    -o "$ZIP_NAME" \
+                                    "$DOWNLOAD_URL"
 
                                 echo "Artifact downloaded successfully!"
                             '''
                         }
                     }
                 }
+
+                // ----------------------------------
+                // 2. Extract Artifact
+                // ----------------------------------
 
                 stage('Extract Artifact') {
                     steps {
@@ -232,6 +264,10 @@ EOF
                     }
                 }
 
+                // ----------------------------------
+                // 3. Run Automated Tests
+                // ----------------------------------
+
                 stage('Run Automated Tests') {
                     steps {
                         sh '''
@@ -246,6 +282,10 @@ EOF
             }
         }
     }
+
+    // ==========================================
+    // POST BUILD ACTIONS
+    // ==========================================
 
     post {
         always {
