@@ -195,18 +195,18 @@ print(f"PR Body State: {body_state}", file=sys.stderr)
 
 # Normalize line endings
 cleaned = (raw_body or "")
-cleaned = cleaned.replace("\r\n", "\n").replace("\r", "\n")
+cleaned = cleaned.replace("\\r\\n", "\\n").replace("\\r", "\\n")
 
 # Ignore fenced code blocks
 cleaned = re.sub(r"```.*?```", "", cleaned, flags=re.DOTALL)
 cleaned = re.sub(r"~~~.*?~~~", "", cleaned, flags=re.DOTALL)
 
 # Ignore inline code
-cleaned = re.sub(r"`[^`\n]*`", "", cleaned)
+cleaned = re.sub(r"`[^`\\n]*`", "", cleaned)
 
 # Match standalone RUN_TEST setting
 pattern = re.compile(
-    r"^[ \t]*RUN_TEST[ \t]*=[ \t]*(true|false)[ \t]*$",
+    r"^[ \\t]*RUN_TEST[ \\t]*=[ \\t]*(true|false)[ \\t]*$",
     re.IGNORECASE
 )
 
