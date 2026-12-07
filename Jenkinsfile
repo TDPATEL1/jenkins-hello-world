@@ -102,6 +102,7 @@ stage('Check PR Test Setting') {
 
                         # Detect RUN_TEST setting
                         python3 - <<'PY'
+
 import json
 import re
 
@@ -110,12 +111,19 @@ with open("pr.json", "r") as file:
 
 body = pr.get("body") or ""
 
+print("========== PR DEBUG ==========")
+print("PR TITLE:", pr.get("title"))
+print("PR BODY:")
+print(repr(body))
+print("==============================")
+
 match = re.search(
-    r"(?im)^[ \\t]*RUN_TEST[ \\t]*=[ \\t]*false[ \\t]*$",
+    r"(?im)^[ \t]*RUN_TEST[ \t]*=[ \t]*false[ \t]*$",
     body
 )
 
 print("false" if match else "true")
+
 PY
                     ''',
                     returnStdout: true
