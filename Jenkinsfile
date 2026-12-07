@@ -65,57 +65,70 @@ pipeline {
                 // 2. Check PR Test Setting
                 // ----------------------------------
 
-                stage('Check PR Test Setting') {
-                    when {
-                        expression {
-                            return env.CHANGE_ID != null
-                        }
-                    }
+                
+stage('Check PR Test Setting') {
+    when {
+        expression {
+            return env.CHANGE_ID?.trim()
+        }
+    }
 
-                    steps {
-                        script {
-                            withCredentials([
-                                usernamePassword(
-                                    credentialsId: 'github-pat',
-                                    usernameVariable: 'GITHUB_USERNAME',
-                                    passwordVariable: 'GITHUB_TOKEN'
-                                )
-                            ]) {
+    steps {
+        script {
+            withCredentials([
+                usernamePassword(
+                    credentialsId: 'github-pat',
+                    usernameVariable: 'GITHUB_USERNAME',
+                    passwordVariable: 'GITHUB_TOKEN'
+                )
+            ]) {
 
-                                env.RUN_TEST = sh(
-                                    script: '''
-                                        set -eu
+                env.RUN_TEST = sh(
+                    script: '''
+                        set -eu
 
-                                        API_URL=$(printf '%s' "$CHANGE_URL" |
-                                            sed -E 's#^https://github.com/([^/]+)/([^/]+)/pull/([0-9]+)/?.*$#https://api.github.com/repos/\\1/\\2/pulls/\\3#'
-                                        )
+                        # Generate GitHub API URL from PR URL
+                        API_URL=$(printf '%s' "$CHANGE_URL" |
+                            sed -E 's#^https://github.com/([^/]+)/([^/]+)/pull/([0-9]+)/?.*$#https://api.github.com/repos/\\1/\\2/pulls/\\3#')
 
-                                        curl --fail --silent --show-error \
-                                            -H "Authorization: Bearer $GITHUB_TOKEN" \
-                                            -H "Accept: application/vnd.github+json" \
-                                            "$API_URL" \
-                                            -o pr.json
+                        echo "Fetching Pull Request description..."
 
-                                        python3 -c '
+                        # Fetch PR details
+                        curl --fail --silent --show-error \
+                            -H "Authorization: Bearer $GITHUB_TOKEN" \
+                            -H "Accept: application/vnd.github+json" \
+                            "$API_URL" \
+                            -o pr.json
+
+                        # Detect RUN_TEST setting
+                        python3 - <<'PY'
 import json
+import re
 
 with open("pr.json", "r") as file:
     pr = json.load(file)
 
 body = pr.get("body") or ""
 
-print("false" if "RUN_TEST=false" in body else "true")
-'
-                                    ''',
-                                    returnStdout: true
-                                ).trim()
-                            }
+match = re.search(
+    r"(?im)^[ \\t]*RUN_TEST[ \\t]*=[ \\t]*false[ \\t]*$",
+    body
+)
 
-                            echo "PR Number: ${env.CHANGE_ID}"
-                            echo "RUN_TEST: ${env.RUN_TEST}"
-                        }
-                    }
-                }
+print("false" if match else "true")
+PY
+                    ''',
+                    returnStdout: true
+                ).trim()
+
+                echo "PR Number: ${env.CHANGE_ID}"
+                echo "RUN_TEST detected: ${env.RUN_TEST}"
+
+            }
+        }
+    }
+}
+
 
                 // ----------------------------------
                 // 3. Compile C Program
