@@ -19,7 +19,7 @@ permissions:
 jobs:
   cleanup:
     name: Delete PR Artifacts Older Than 7 Days
-    runs-on: ubuntu-latest
+    runs-on: self-hosted
 
     env:
       JFROG_URL: ${{ secrets.JFROG_URL }}
