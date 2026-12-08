@@ -1,4 +1,3 @@
-
 pipeline {
     agent any
 
@@ -7,7 +6,6 @@ pipeline {
         REPO = 'jenkins-artifacts'
         VERSION = '1.0.0.3'
         GIT_REPO_NAME = 'Jenkins-hello-world'
-        RUN_TEST = 'true'
     }
 
     stages {
@@ -26,6 +24,9 @@ pipeline {
                 stage('Build Metadata') {
                     steps {
                         script {
+                            // Default: Run automated tests
+                            env.RUN_TEST = 'true'
+
                             env.BUILD_TIMESTAMP = sh(
                                 script: "TZ=Asia/Kolkata date '+%Y.%m.%d_%H.%M'",
                                 returnStdout: true
@@ -55,8 +56,10 @@ pipeline {
 
                             env.ZIP_NAME = "${env.ARTIFACT_NAME}.zip"
 
+                            echo "Commit: ${env.COMMIT_FULL}"
                             echo "Artifact: ${env.ZIP_NAME}"
                             echo "Folder: ${env.ARTIFACT_FOLDER}"
+                            echo "Default RUN_TEST: ${env.RUN_TEST}"
                         }
                     }
                 }
@@ -68,12 +71,19 @@ pipeline {
                 stage('Check PR Test Setting') {
                     when {
                         expression {
-                            return env.CHANGE_ID != null
+                            return env.CHANGE_ID != null &&
+                                   !env.CHANGE_ID.trim().isEmpty()
                         }
                     }
 
                     steps {
                         script {
+                            if (!env.CHANGE_URL) {
+                                error("CHANGE_URL is not set for PR #${env.CHANGE_ID}")
+                            }
+
+                            def detectedRunTest = ''
+
                             withCredentials([
                                 usernamePassword(
                                     credentialsId: 'github-pat',
@@ -82,37 +92,170 @@ pipeline {
                                 )
                             ]) {
 
-                                env.RUN_TEST = sh(
+                                detectedRunTest = sh(
                                     script: '''
                                         set -eu
 
-                                        API_URL=$(printf '%s' "$CHANGE_URL" |
-                                            sed -E 's#^https://github.com/([^/]+)/([^/]+)/pull/([0-9]+)/?.*$#https://api.github.com/repos/\\1/\\2/pulls/\\3#'
-                                        )
+                                        # ----------------------------------
+                                        # Generate GitHub API URL
+                                        # ----------------------------------
 
-                                        curl --fail --silent --show-error \
+                                        API_URL=$(printf '%s' "$CHANGE_URL" |
+                                            sed -E 's#^https://github[.]com/([^/]+)/([^/]+)/pull/([0-9]+)/?.*$#https://api.github.com/repos/\\1/\\2/pulls/\\3#')
+
+                                        case "$API_URL" in
+                                            https://api.github.com/repos/*/*/pulls/*)
+                                                ;;
+                                            *)
+                                                echo "ERROR: Invalid GitHub PR URL" >&2
+                                                exit 1
+                                                ;;
+                                        esac
+
+                                        echo "PR Number: $CHANGE_ID" >&2
+                                        echo "GitHub API URL: $API_URL" >&2
+
+                                        # ----------------------------------
+                                        # Fetch PR Details
+                                        # ----------------------------------
+
+                                        rm -f pr.json
+
+                                        HTTP_CODE=$(curl -sS \
+                                            -w '%{http_code}' \
                                             -H "Authorization: Bearer $GITHUB_TOKEN" \
                                             -H "Accept: application/vnd.github+json" \
+                                            -H "X-GitHub-Api-Version: 2022-11-28" \
                                             "$API_URL" \
-                                            -o pr.json
+                                            -o pr.json)
 
-                                        python3 -c '
+                                        echo "GitHub API HTTP Status: $HTTP_CODE" >&2
+
+                                        if [ "$HTTP_CODE" != "200" ]; then
+
+                                            python3 - "$HTTP_CODE" <<'PY'
 import json
+import sys
 
-with open("pr.json", "r") as file:
-    pr = json.load(file)
+http_code = sys.argv[1]
+message = ""
 
-body = pr.get("body") or ""
+try:
+    with open("pr.json", "r", encoding="utf-8") as f:
+        data = json.load(f)
+    message = data.get("message", "")
+except Exception:
+    pass
 
-print("false" if "RUN_TEST=false" in body else "true")
-'
+print(
+    f"ERROR: GitHub API request failed with HTTP {http_code}: {message}",
+    file=sys.stderr
+)
+PY
+
+                                            exit 1
+                                        fi
+
+                                        # ----------------------------------
+                                        # Parse PR Description
+                                        # ----------------------------------
+
+                                        python3 - "$CHANGE_ID" <<'PY'
+import json
+import re
+import sys
+
+expected_pr = str(sys.argv[1]).strip()
+
+with open("pr.json", "r", encoding="utf-8") as f:
+    pr = json.load(f)
+
+# Verify PR number
+actual_pr = str(pr.get("number", "")).strip()
+
+if actual_pr != expected_pr:
+    print(
+        f"ERROR: PR number mismatch. Expected {expected_pr}, got {actual_pr}",
+        file=sys.stderr
+    )
+    sys.exit(1)
+
+# Read PR information
+title = pr.get("title") or ""
+raw_body = pr.get("body")
+
+body_state = (
+    "null" if raw_body is None
+    else "empty" if not raw_body.strip()
+    else "populated"
+)
+
+print(f"PR Title: {title}", file=sys.stderr)
+print(f"PR Body State: {body_state}", file=sys.stderr)
+
+# Normalize line endings
+cleaned = (raw_body or "")
+cleaned = cleaned.replace("\\r\\n", "\\n").replace("\\r", "\\n")
+
+# Ignore fenced code blocks
+cleaned = re.sub(r"```.*?```", "", cleaned, flags=re.DOTALL)
+cleaned = re.sub(r"~~~.*?~~~", "", cleaned, flags=re.DOTALL)
+
+# Ignore inline code
+cleaned = re.sub(r"`[^`\\n]*`", "", cleaned)
+
+# Match standalone RUN_TEST setting
+pattern = re.compile(
+    r"^[ \\t]*RUN_TEST[ \\t]*=[ \\t]*(true|false)[ \\t]*$",
+    re.IGNORECASE
+)
+
+matches = []
+
+for line in cleaned.splitlines():
+    match = pattern.match(line)
+
+    if match:
+        matches.append(match.group(1).lower())
+
+# Use the last valid setting if multiple are present
+if matches:
+    result = matches[-1]
+    print(
+        f"Detected PR Setting: {result}",
+        file=sys.stderr
+    )
+
+else:
+    result = "true"
+    print(
+        "No RUN_TEST setting found. Defaulting to true.",
+        file=sys.stderr
+    )
+
+# Only print the final value to stdout
+print(result)
+PY
+
                                     ''',
                                     returnStdout: true
                                 ).trim()
                             }
 
+                            // ----------------------------------
+                            // Validate and Assign RUN_TEST
+                            // ----------------------------------
+
+                            if (!(detectedRunTest in ['true', 'false'])) {
+                                error(
+                                    "Invalid RUN_TEST value returned: '${detectedRunTest}'"
+                                )
+                            }
+
+                            env.RUN_TEST = detectedRunTest
+
                             echo "PR Number: ${env.CHANGE_ID}"
-                            echo "RUN_TEST: ${env.RUN_TEST}"
+                            echo "Final env.RUN_TEST: ${env.RUN_TEST}"
                         }
                     }
                 }
@@ -206,6 +349,7 @@ EOF
         // ==========================================
 
         stage('Automated Tests') {
+
             when {
                 expression {
                     return env.RUN_TEST != 'false'
