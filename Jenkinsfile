@@ -181,16 +181,15 @@ body_state = (
 print(f"PR Title: {title}", file=sys.stderr)
 print(f"PR Body State: {body_state}", file=sys.stderr)
 
-# Normalize line endings
-cleaned = (raw_body or "")
-cleaned = cleaned.replace("\r\n", "\n").replace("\r", "\n")
+# Normalize line endings without escape sequences
+cleaned = (raw_body or "").replace(chr(13), "")
 
 # Ignore fenced code blocks
 cleaned = re.sub(r"```.*?```", "", cleaned, flags=re.DOTALL)
 cleaned = re.sub(r"~~~.*?~~~", "", cleaned, flags=re.DOTALL)
 
 # Ignore inline code
-cleaned = re.sub(r"`[^`\n]*`", "", cleaned)
+cleaned = re.sub(r"`[^`]*`", "", cleaned)
 
 # Match standalone TEST_RUN setting
 # Supports:
