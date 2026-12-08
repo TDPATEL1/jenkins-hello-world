@@ -1,0 +1,115 @@
+
+name: Cleanup Old PR Artifacts
+
+on:
+  schedule:
+    - cron: '30 5 * * *' # 11:00 AM IST
+
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Preview deletions without deleting files'
+        type: boolean
+        required: true
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  cleanup:
+    name: Delete PR Artifacts Older Than 7 Days
+    runs-on: ubuntu-latest
+
+    env:
+      JFROG_URL: ${{ secrets.JFROG_URL }}
+      JFROG_TOKEN: ${{ secrets.JFROG_TOKEN }}
+      REPO: jenkins-artifacts
+      DRY_RUN: ${{ inputs.dry_run }}
+
+    steps:
+      - name: Find and Delete Expired PR Artifacts
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          echo "======================================"
+          echo "Starting PR Artifact Cleanup"
+          echo "======================================"
+
+          if [[ -z "$JFROG_URL" || -z "$JFROG_TOKEN" ]]; then
+            echo "ERROR: JFrog credentials are missing."
+            exit 1
+          fi
+
+          # Remove trailing slash
+          JFROG_URL="${JFROG_URL%/}"
+
+          # Search PR artifacts older than 7 days
+          AQL=$(cat <<EOF
+          items.find({
+            "repo": "$REPO",
+            "type": "file",
+            "path": {"\$match": "PR/*"},
+            "created": {"\$before": "7d"}
+          }).include("repo", "path", "name", "created")
+          EOF
+          )
+
+          echo "Searching for expired PR artifacts..."
+
+          RESPONSE=$(curl -fsS \
+            -H "Authorization: Bearer $JFROG_TOKEN" \
+            -H "Content-Type: text/plain" \
+            -X POST \
+            --data-binary "$AQL" \
+            "$JFROG_URL/api/search/aql")
+
+          COUNT=$(echo "$RESPONSE" | jq '.results | length')
+
+          echo "Expired artifacts found: $COUNT"
+
+          if [[ "$COUNT" -eq 0 ]]; then
+            echo "No expired PR artifacts found."
+            exit 0
+          fi
+
+          echo "$RESPONSE" | jq -r \
+            '.results[] | [.path, .name, .created] | @tsv' |
+          while IFS=$'\t' read -r path name created; do
+
+            echo "--------------------------------------"
+            echo "Artifact: $name"
+            echo "Path: $path"
+            echo "Created: $created"
+
+            if [[ "$DRY_RUN" == "true" ]]; then
+              echo "DRY RUN: Would delete this artifact."
+              continue
+            fi
+
+            ENCODED_PATH=$(python3 -c \
+              'import sys, urllib.parse; print(urllib.parse.quote(sys.argv[1], safe="/"))' \
+              "$path")
+
+            ENCODED_NAME=$(python3 -c \
+              'import sys, urllib.parse; print(urllib.parse.quote(sys.argv[1], safe=""))' \
+              "$name")
+
+            STATUS=$(curl -sS -o /dev/null -w "%{http_code}" \
+              -H "Authorization: Bearer $JFROG_TOKEN" \
+              -X DELETE \
+              "$JFROG_URL/$REPO/$ENCODED_PATH/$ENCODED_NAME")
+
+            if [[ "$STATUS" == "200" || "$STATUS" == "204" ]]; then
+              echo "SUCCESS: Artifact deleted."
+            else
+              echo "ERROR: Failed to delete artifact. HTTP $STATUS"
+              exit 1
+            fi
+
+          done
+
+          echo "======================================"
+          echo "PR Artifact Cleanup Completed"
+          echo "======================================"
