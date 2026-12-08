@@ -1,3 +1,4 @@
+
 pipeline {
     agent any
 
@@ -22,8 +23,8 @@ pipeline {
                 stage('Build Metadata') {
                     steps {
                         script {
-                            // Default: Run automated tests
-                            env.RUN_TEST = 'true'
+                            // Default: Boolean true (stored as environment text)
+                            env.TEST_RUN = 'true'
 
                             env.BUILD_TIMESTAMP = sh(
                                 script: "TZ=Asia/Kolkata date '+%Y.%m.%d_%H.%M'",
@@ -53,7 +54,7 @@ pipeline {
                             echo "Commit: ${env.COMMIT_FULL}"
                             echo "Artifact: ${env.ZIP_NAME}"
                             echo "Folder: ${env.ARTIFACT_FOLDER}"
-                            echo "Default RUN_TEST: ${env.RUN_TEST}"
+                            echo "Default TEST_RUN: ${env.TEST_RUN.toBoolean()}"
                         }
                     }
                 }
@@ -64,7 +65,8 @@ pipeline {
                 stage('Check PR Test Setting') {
                     when {
                         expression {
-                            return env.CHANGE_ID != null && !env.CHANGE_ID.trim().isEmpty()
+                            return env.CHANGE_ID != null &&
+                                   !env.CHANGE_ID.trim().isEmpty()
                         }
                     }
 
@@ -74,7 +76,7 @@ pipeline {
                                 error("CHANGE_URL is not set for PR #${env.CHANGE_ID}")
                             }
 
-                            def detectedRunTest = ''
+                            def detectedTestRun = ''
 
                             withCredentials([
                                 usernamePassword(
@@ -83,7 +85,7 @@ pipeline {
                                     passwordVariable: 'GITHUB_TOKEN'
                                 )
                             ]) {
-                                detectedRunTest = sh(
+                                detectedTestRun = sh(
                                     script: '''
                                         set -eu
 
@@ -181,18 +183,26 @@ print(f"PR Body State: {body_state}", file=sys.stderr)
 
 # Normalize line endings
 cleaned = (raw_body or "")
-cleaned = cleaned.replace("\\r\\n", "\\n").replace("\\r", "\\n")
+cleaned = cleaned.replace("\r\n", "\n").replace("\r", "\n")
 
 # Ignore fenced code blocks
 cleaned = re.sub(r"```.*?```", "", cleaned, flags=re.DOTALL)
 cleaned = re.sub(r"~~~.*?~~~", "", cleaned, flags=re.DOTALL)
 
 # Ignore inline code
-cleaned = re.sub(r"`[^`\\n]*`", "", cleaned)
+cleaned = re.sub(r"`[^`\n]*`", "", cleaned)
 
-# Match standalone RUN_TEST setting
+# Match standalone TEST_RUN setting
+# Supports:
+# TEST_RUN=false
+# TEST_RUN = false
+# TEST_RUN: false
+# - TEST_RUN=false
+# - TEST_RUN: false
+# Case-insensitive matching
+
 pattern = re.compile(
-    r"^[ \\t]*RUN_TEST[ \\t]*=[ \\t]*(true|false)[ \\t]*$",
+    r"^[ \t]*(?:-[ \t]*)?TEST_RUN[ \t]*[:=][ \t]*(true|false)[ \t]*$",
     re.IGNORECASE
 )
 
@@ -203,13 +213,13 @@ for line in cleaned.splitlines():
     if match:
         matches.append(match.group(1).lower())
 
-# Use the last valid setting if multiple are present
+# Use the last valid setting
 if matches:
     result = matches[-1]
     print(f"Detected PR Setting: {result}", file=sys.stderr)
 else:
     result = "true"
-    print("No RUN_TEST setting found. Defaulting to true.", file=sys.stderr)
+    print("No TEST_RUN setting found. Defaulting to true.", file=sys.stderr)
 
 # Only print the final value to stdout
 print(result)
@@ -220,16 +230,19 @@ PY
                             }
 
                             // ----------------------------------
-                            // Validate and Assign RUN_TEST
+                            // Validate and Assign TEST_RUN
                             // ----------------------------------
-                            if (!(detectedRunTest in ['true', 'false'])) {
-                                error("Invalid RUN_TEST value returned: '${detectedRunTest}'")
+                            if (!(detectedTestRun in ['true', 'false'])) {
+                                error("Invalid TEST_RUN value returned: '${detectedTestRun}'")
                             }
 
-                            env.RUN_TEST = detectedRunTest
+                            env.TEST_RUN = detectedTestRun
+
+                            // Convert environment string to Groovy Boolean
+                            boolean testRunBoolean = env.TEST_RUN.toBoolean()
 
                             echo "PR Number: ${env.CHANGE_ID}"
-                            echo "Final env.RUN_TEST: ${env.RUN_TEST}"
+                            echo "Final TEST_RUN: ${testRunBoolean}"
                         }
                     }
                 }
@@ -369,7 +382,8 @@ EOF
         stage('Automated Tests') {
             when {
                 expression {
-                    return env.RUN_TEST != 'false'
+                    // Convert String to actual Boolean
+                    return env.TEST_RUN.toBoolean()
                 }
             }
 
@@ -473,11 +487,11 @@ EOF
             echo 'Pipeline execution completed.'
 
             script {
-                if (env.RUN_TEST == 'false') {
+                if (!env.TEST_RUN.toBoolean()) {
                     publishChecks(
                         name: 'Jenkins / Automated Tests',
                         title: 'Automated Tests Skipped',
-                        summary: 'Tests were skipped because RUN_TEST=false was specified in the PR description.',
+                        summary: 'Tests were skipped because TEST_RUN=false was specified in the PR description.',
                         status: 'COMPLETED',
                         conclusion: 'SKIPPED',
                         detailsURL: env.BUILD_URL
