@@ -3,9 +3,9 @@ pipeline {
 
     environment {
         ARTIFACTORY_URL = 'http://artifactory:8082/artifactory'
-        REPO = 'jenkins-artifacts'
-        VERSION = '1.0.0.3'
-        GIT_REPO_NAME = 'Jenkins-hello-world'
+        REPO            = 'jenkins-artifacts'
+        VERSION         = '1.0.0.3'
+        GIT_REPO_NAME   = 'Jenkins-hello-world'
     }
 
     stages {
@@ -13,14 +13,12 @@ pipeline {
         // ==========================================
         // JOB 1: BUILD
         // ==========================================
-
         stage('Build') {
             stages {
 
                 // ----------------------------------
                 // 1. Build Metadata
                 // ----------------------------------
-
                 stage('Build Metadata') {
                     steps {
                         script {
@@ -41,20 +39,16 @@ pipeline {
 
                             if (env.CHANGE_ID) {
                                 env.ARTIFACT_FOLDER = 'PR'
-                                env.BUILD_TYPE = "PR-${env.CHANGE_ID}"
-
+                                env.BUILD_TYPE      = "PR-${env.CHANGE_ID}"
                             } else if (env.BRANCH_NAME == 'main') {
                                 env.ARTIFACT_FOLDER = 'master'
-                                env.BUILD_TYPE = 'master'
-
+                                env.BUILD_TYPE      = 'master'
                             } else {
                                 error("Unsupported branch: ${env.BRANCH_NAME}")
                             }
 
-                            env.ARTIFACT_NAME =
-                                "${env.VERSION}_${env.BUILD_TYPE}_${env.BUILD_TIMESTAMP}_${env.COMMIT_SHORT}"
-
-                            env.ZIP_NAME = "${env.ARTIFACT_NAME}.zip"
+                            env.ARTIFACT_NAME = "${env.VERSION}_${env.BUILD_TYPE}_${env.BUILD_TIMESTAMP}_${env.COMMIT_SHORT}"
+                            env.ZIP_NAME      = "${env.ARTIFACT_NAME}.zip"
 
                             echo "Commit: ${env.COMMIT_FULL}"
                             echo "Artifact: ${env.ZIP_NAME}"
@@ -67,12 +61,10 @@ pipeline {
                 // ----------------------------------
                 // 2. Check PR Test Setting
                 // ----------------------------------
-
                 stage('Check PR Test Setting') {
                     when {
                         expression {
-                            return env.CHANGE_ID != null &&
-                                   !env.CHANGE_ID.trim().isEmpty()
+                            return env.CHANGE_ID != null && !env.CHANGE_ID.trim().isEmpty()
                         }
                     }
 
@@ -91,7 +83,6 @@ pipeline {
                                     passwordVariable: 'GITHUB_TOKEN'
                                 )
                             ]) {
-
                                 detectedRunTest = sh(
                                     script: '''
                                         set -eu
@@ -99,7 +90,6 @@ pipeline {
                                         # ----------------------------------
                                         # Generate GitHub API URL
                                         # ----------------------------------
-
                                         API_URL=$(printf '%s' "$CHANGE_URL" |
                                             sed -E 's#^https://github[.]com/([^/]+)/([^/]+)/pull/([0-9]+)/?.*$#https://api.github.com/repos/\\1/\\2/pulls/\\3#')
 
@@ -118,7 +108,6 @@ pipeline {
                                         # ----------------------------------
                                         # Fetch PR Details
                                         # ----------------------------------
-
                                         rm -f pr.json
 
                                         HTTP_CODE=$(curl -sS \
@@ -132,7 +121,6 @@ pipeline {
                                         echo "GitHub API HTTP Status: $HTTP_CODE" >&2
 
                                         if [ "$HTTP_CODE" != "200" ]; then
-
                                             python3 - "$HTTP_CODE" <<'PY'
 import json
 import sys
@@ -152,14 +140,12 @@ print(
     file=sys.stderr
 )
 PY
-
                                             exit 1
                                         fi
 
                                         # ----------------------------------
                                         # Parse PR Description
                                         # ----------------------------------
-
                                         python3 - "$CHANGE_ID" <<'PY'
 import json
 import re
@@ -214,29 +200,20 @@ matches = []
 
 for line in cleaned.splitlines():
     match = pattern.match(line)
-
     if match:
         matches.append(match.group(1).lower())
 
 # Use the last valid setting if multiple are present
 if matches:
     result = matches[-1]
-    print(
-        f"Detected PR Setting: {result}",
-        file=sys.stderr
-    )
-
+    print(f"Detected PR Setting: {result}", file=sys.stderr)
 else:
     result = "true"
-    print(
-        "No RUN_TEST setting found. Defaulting to true.",
-        file=sys.stderr
-    )
+    print("No RUN_TEST setting found. Defaulting to true.", file=sys.stderr)
 
 # Only print the final value to stdout
 print(result)
 PY
-
                                     ''',
                                     returnStdout: true
                                 ).trim()
@@ -245,11 +222,8 @@ PY
                             // ----------------------------------
                             // Validate and Assign RUN_TEST
                             // ----------------------------------
-
                             if (!(detectedRunTest in ['true', 'false'])) {
-                                error(
-                                    "Invalid RUN_TEST value returned: '${detectedRunTest}'"
-                                )
+                                error("Invalid RUN_TEST value returned: '${detectedRunTest}'")
                             }
 
                             env.RUN_TEST = detectedRunTest
@@ -263,7 +237,6 @@ PY
                 // ----------------------------------
                 // 3. Compile C Program
                 // ----------------------------------
-
                 stage('Compile C Program') {
                     steps {
                         sh '''
@@ -280,7 +253,6 @@ PY
                 // ----------------------------------
                 // 4. Prepare Artifact Package
                 // ----------------------------------
-
                 stage('Prepare Artifact Package') {
                     steps {
                         sh '''
@@ -315,12 +287,35 @@ EOF
                     }
                 }
             }
+
+            post {
+                success {
+                    publishChecks(
+                        name: 'Jenkins / Build',
+                        title: 'Build Successful',
+                        summary: 'C program compiled and artifact package created successfully.',
+                        status: 'COMPLETED',
+                        conclusion: 'SUCCESS',
+                        detailsURL: env.BUILD_URL
+                    )
+                }
+
+                failure {
+                    publishChecks(
+                        name: 'Jenkins / Build',
+                        title: 'Build Failed',
+                        summary: 'Build or artifact packaging failed.',
+                        status: 'COMPLETED',
+                        conclusion: 'FAILURE',
+                        detailsURL: env.BUILD_URL
+                    )
+                }
+            }
         }
 
         // ==========================================
         // JOB 2: UPLOAD TO JFROG
         // ==========================================
-
         stage('Upload to JFrog') {
             steps {
                 withCredentials([
@@ -342,14 +337,36 @@ EOF
                     '''
                 }
             }
+
+            post {
+                success {
+                    publishChecks(
+                        name: 'Jenkins / Upload Artifact',
+                        title: 'Artifact Upload Successful',
+                        summary: 'Artifact uploaded to JFrog successfully.',
+                        status: 'COMPLETED',
+                        conclusion: 'SUCCESS',
+                        detailsURL: env.BUILD_URL
+                    )
+                }
+
+                failure {
+                    publishChecks(
+                        name: 'Jenkins / Upload Artifact',
+                        title: 'Artifact Upload Failed',
+                        summary: 'Failed to upload the artifact to JFrog.',
+                        status: 'COMPLETED',
+                        conclusion: 'FAILURE',
+                        detailsURL: env.BUILD_URL
+                    )
+                }
+            }
         }
 
         // ==========================================
         // JOB 3: AUTOMATED TESTS
         // ==========================================
-
         stage('Automated Tests') {
-
             when {
                 expression {
                     return env.RUN_TEST != 'false'
@@ -361,7 +378,6 @@ EOF
                 // ----------------------------------
                 // 1. Download Artifact from JFrog
                 // ----------------------------------
-
                 stage('Download Artifact from JFrog') {
                     steps {
                         withCredentials([
@@ -390,7 +406,6 @@ EOF
                 // ----------------------------------
                 // 2. Extract Artifact
                 // ----------------------------------
-
                 stage('Extract Artifact') {
                     steps {
                         sh '''
@@ -411,7 +426,6 @@ EOF
                 // ----------------------------------
                 // 3. Run Automated Tests
                 // ----------------------------------
-
                 stage('Run Automated Tests') {
                     steps {
                         sh '''
@@ -424,24 +438,60 @@ EOF
                     }
                 }
             }
+
+            post {
+                success {
+                    publishChecks(
+                        name: 'Jenkins / Automated Tests',
+                        title: 'Automated Tests Successful',
+                        summary: 'Automated tests completed successfully.',
+                        status: 'COMPLETED',
+                        conclusion: 'SUCCESS',
+                        detailsURL: env.BUILD_URL
+                    )
+                }
+
+                failure {
+                    publishChecks(
+                        name: 'Jenkins / Automated Tests',
+                        title: 'Automated Tests Failed',
+                        summary: 'One or more automated tests failed.',
+                        status: 'COMPLETED',
+                        conclusion: 'FAILURE',
+                        detailsURL: env.BUILD_URL
+                    )
+                }
+            }
         }
     }
 
     // ==========================================
     // POST BUILD ACTIONS
     // ==========================================
-
     post {
         always {
-            echo "Jenkins pipeline finished: ${currentBuild.currentResult}"
+            echo 'Pipeline execution completed.'
+
+            script {
+                if (env.RUN_TEST == 'false') {
+                    publishChecks(
+                        name: 'Jenkins / Automated Tests',
+                        title: 'Automated Tests Skipped',
+                        summary: 'Tests were skipped because RUN_TEST=false was specified in the PR description.',
+                        status: 'COMPLETED',
+                        conclusion: 'SKIPPED',
+                        detailsURL: env.BUILD_URL
+                    )
+                }
+            }
         }
 
         success {
-            echo "Pipeline completed successfully!"
+            echo 'Pipeline completed successfully.'
         }
 
         failure {
-            echo "Pipeline failed. Check the stage logs."
+            echo 'Pipeline failed.'
         }
     }
 }
