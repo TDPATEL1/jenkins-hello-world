@@ -348,6 +348,15 @@ EOF
                         echo "Artifact uploaded successfully!"
                     '''
                 }
+
+                // Display Artifactory link on Jenkins build status page
+                script {
+                    def artifactUrl =
+                        "http://localhost:8082/ui/repos/tree/General/${REPO}/${ARTIFACT_FOLDER}/${ZIP_NAME}"
+
+                    currentBuild.description =
+                        "<a href='${artifactUrl}' target='_blank'>View Artifact in Artifactory</a>"
+                }
             }
 
             post {
