@@ -1,10 +1,3 @@
-def authorEmailMap = [
-    'TDPATEL1'  : 'example@gmail.com',
-    'developer1': 'developer1@gmail.com',
-    'developer2': 'developer2@gmail.com'
-]
-
-
 pipeline {
     agent any
 
@@ -520,144 +513,52 @@ EOF
                 // Send notifications only for pull-request builds.
                 if (env.CHANGE_ID && !env.CHANGE_ID.trim().isEmpty()) {
                     try {
-                        // %ae is the latest commit author's email (not the committer email).
+                        // Get the latest commit's committer email.
+                        // %ce is the committer email (not the author email).
                         def latestCommitInfo = sh(
-                            script: "git log -1 --format='%H%x09%ae'",
+                            script: "git log -1 --format='%H%x09%ce'",
                             returnStdout: true
                         ).trim().split('\\t', 2)
 
                         if (latestCommitInfo.length < 2 || !latestCommitInfo[0]) {
-                            error('Could not read the latest commit SHA from the PR checkout.')
+                            error('Could not read the latest commit information from the PR checkout.')
                         }
 
                         env.NOTIFY_COMMIT_SHA = latestCommitInfo[0].trim()
-                        def latestCommitEmail = latestCommitInfo.length > 1 ? latestCommitInfo[1].trim() : ''
+                        def committerEmail = latestCommitInfo[1].trim()
 
-                        // Fetch the PR creator/title and the latest commit's GitHub author login.
-                        // The login lets us use the same username-to-email mapping for both people.
-                        withCredentials([
-                            usernamePassword(
-                                credentialsId: 'github-pat',
-                                usernameVariable: 'GITHUB_USERNAME',
-                                passwordVariable: 'GITHUB_TOKEN'
-                            )
-                        ]) {
-                            sh(script: '''
-                                set -eu
-
-                                API_URL=$(printf '%s' "$CHANGE_URL" |
-                                    sed -E 's#^https://github[.]com/([^/]+)/([^/]+)/pull/([0-9]+)/?.*$#https://api.github.com/repos/\\1/\\2/pulls/\\3#')
-
-                                case "$API_URL" in
-                                    https://api.github.com/repos/*/*/pulls/*) ;;
-                                    *) echo "ERROR: Invalid GitHub PR URL: $CHANGE_URL" >&2; exit 1 ;;
-                                esac
-
-                                REPO_API_URL="${API_URL%/pulls/*}"
-
-                                curl --fail --silent --show-error \
-                                    -H "Authorization: Bearer $GITHUB_TOKEN" \
-                                    -H "Accept: application/vnd.github+json" \
-                                    -H "X-GitHub-Api-Version: 2022-11-28" \
-                                    "$API_URL" \
-                                    -o notification_pr.json
-
-                                # If GitHub cannot associate the commit with an account,
-                                # keep an empty commit-author login and use the Git email fallback.
-                                if ! curl --fail --silent --show-error \
-                                    -H "Authorization: Bearer $GITHUB_TOKEN" \
-                                    -H "Accept: application/vnd.github+json" \
-                                    -H "X-GitHub-Api-Version: 2022-11-28" \
-                                    "$REPO_API_URL/commits/$NOTIFY_COMMIT_SHA" \
-                                    -o notification_commit.json; then
-                                    printf '{}\\n' > notification_commit.json
-                                fi
-
-                                python3 - <<'PYTHON'
-import json
-import os
-
-with open('notification_pr.json', 'r', encoding='utf-8') as f:
-    pr = json.load(f)
-
-expected_pr = str(os.environ.get('CHANGE_ID', '')).strip()
-actual_pr = str(pr.get('number', '')).strip()
-if actual_pr != expected_pr:
-    raise SystemExit(f'PR number mismatch: expected {expected_pr}, received {actual_pr}')
-
-pr_author = (pr.get('user') or {}).get('login') or ''
-pr_title = pr.get('title') or ''
-if not pr_author:
-    raise SystemExit('GitHub PR API response did not contain the PR creator username.')
-
-try:
-    with open('notification_commit.json', 'r', encoding='utf-8') as f:
-        commit = json.load(f)
-    latest_author_login = ((commit.get('author') or {}).get('login')) or ''
-except Exception:
-    latest_author_login = ''
-
-with open('notification_pr_author.txt', 'w', encoding='utf-8') as f:
-    f.write(pr_author)
-with open('notification_pr_title.txt', 'w', encoding='utf-8') as f:
-    f.write(pr_title)
-with open('notification_commit_author.txt', 'w', encoding='utf-8') as f:
-    f.write(latest_author_login)
-PYTHON
-                            ''')
+                        // Read the repository owner's email from the tracked .repoowner file.
+                        def repoOwnerEmail = ''
+                        if (fileExists('.repoowner')) {
+                            repoOwnerEmail = readFile('.repoowner')
+                                .readLines()
+                                .collect { it.trim() }
+                                .find { it && !it.startsWith('#') } ?: ''
+                        } else {
+                            echo "WARNING: .repoowner file was not found in the workspace."
                         }
 
-                        def prAuthor = readFile('notification_pr_author.txt').trim()
-                        def prTitle = readFile('notification_pr_title.txt').trim()
-                        def latestAuthorLogin = readFile('notification_commit_author.txt').trim()
-
-                        // Find mapping keys case-insensitively.
-                        def mappedEmailFor = { String username ->
-                            if (!username) {
-                                return null
-                            }
-                            def entry = authorEmailMap.find { key, value ->
-                                key.equalsIgnoreCase(username)
-                            }
-                            return entry?.value
-                        }
-
-                        def prAuthorEmail = mappedEmailFor(prAuthor)
-                        def latestAuthorMappedEmail = mappedEmailFor(latestAuthorLogin)
-
-                        // Prefer the mapping for the latest author; otherwise use git %ae.
-                        def latestAuthorEmail = latestAuthorMappedEmail ?: latestCommitEmail
-
-                        // Deduplicate addresses (case-insensitively).
-                        // If PR creator and latest author are the same GitHub account,
-                        // both use the same mapping and therefore produce one recipient.
+                        // Add committer and repository owner, removing duplicate addresses.
                         def recipientsByEmail = [:]
                         def addRecipient = { String candidateEmail ->
-                            if (candidateEmail?.trim() && candidateEmail.contains('@')) {
-                                def cleanEmail = candidateEmail.trim()
+                            def cleanEmail = candidateEmail?.trim()
+                            if (cleanEmail && cleanEmail ==~ /(?i)^[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}$/) {
                                 def normalizedEmail = cleanEmail.toLowerCase()
                                 if (!recipientsByEmail.containsKey(normalizedEmail)) {
                                     recipientsByEmail[normalizedEmail] = cleanEmail
                                 }
+                            } else if (cleanEmail) {
+                                echo "WARNING: Ignoring invalid email address: ${cleanEmail}"
                             }
                         }
 
-                        if (prAuthorEmail) {
-                            addRecipient(prAuthorEmail)
-                        } else {
-                            echo "WARNING: No email mapping found for PR creator '${prAuthor}'"
-                        }
-
-                        if (latestAuthorEmail) {
-                            addRecipient(latestAuthorEmail)
-                        } else {
-                            echo "WARNING: No email address found for latest commit author '${latestAuthorLogin ?: 'unknown'}'"
-                        }
+                        addRecipient(committerEmail)
+                        addRecipient(repoOwnerEmail)
 
                         def recipients = recipientsByEmail.values().join(',')
 
                         if (!recipients) {
-                            echo 'WARNING: No notification recipients were resolved. No email was sent.'
+                            echo 'WARNING: No valid notification recipients were found. No email was sent.'
                         } else {
                             def finalStatus = currentBuild.currentResult ?: 'UNKNOWN'
                             def failureDetails = ''
@@ -679,9 +580,8 @@ The Jenkins pipeline for the following Pull Request has completed.
 
 Repository: ${env.GIT_REPO_NAME}
 PR Number: #${env.CHANGE_ID}
-PR Title: ${prTitle}
-PR Creator: ${prAuthor}
-Latest Commit Author: ${latestAuthorLogin ?: 'Not associated with a GitHub account'}
+Latest Committer Email: ${committerEmail ?: 'Not available'}
+Repository Owner Email: ${repoOwnerEmail ?: 'Not available'}
 Pipeline Status: ${finalStatus}
 Build Number: ${env.BUILD_NUMBER}
 Build URL: ${env.BUILD_URL}
