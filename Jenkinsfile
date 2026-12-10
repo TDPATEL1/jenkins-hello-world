@@ -1,3 +1,9 @@
+def authorEmailMap = [
+    'TDPATEL1'  : 'example@gmail.com',
+    'developer1': 'developer1@gmail.com',
+    'developer2': 'developer2@gmail.com'
+]
+
 
 pipeline {
     agent any
@@ -488,22 +494,219 @@ EOF
     }
 
     // ==========================================
-    // POST BUILD ACTIONS
+    // POST BUILD ACTIONS + PR EMAIL NOTIFICATION
     // ==========================================
     post {
         always {
             echo 'Pipeline execution completed.'
 
             script {
-                if (!env.TEST_RUN.toBoolean()) {
-                    publishChecks(
-                        name: 'Jenkins / Automated Tests',
-                        title: 'Automated Tests Skipped',
-                        summary: 'Tests were skipped because TEST_RUN=false was specified in the PR description.',
-                        status: 'COMPLETED',
-                        conclusion: 'SKIPPED',
-                        detailsURL: env.BUILD_URL
-                    )
+                // Publish the skipped-tests check only when TEST_RUN was initialized.
+                if (env.CHANGE_ID && env.TEST_RUN?.toBoolean() == false) {
+                    try {
+                        publishChecks(
+                            name: 'Jenkins / Automated Tests',
+                            title: 'Automated Tests Skipped',
+                            summary: 'Tests were skipped because TEST_RUN=false was specified in the PR description.',
+                            status: 'COMPLETED',
+                            conclusion: 'SKIPPED',
+                            detailsURL: env.BUILD_URL
+                        )
+                    } catch (Exception checkError) {
+                        echo "WARNING: Could not publish skipped-tests check: ${checkError.message}"
+                    }
+                }
+
+                // Send notifications only for pull-request builds.
+                if (env.CHANGE_ID && !env.CHANGE_ID.trim().isEmpty()) {
+                    try {
+                        // %ae is the latest commit author's email (not the committer email).
+                        def latestCommitInfo = sh(
+                            script: "git log -1 --format='%H%x09%ae'",
+                            returnStdout: true
+                        ).trim().split('\\t', 2)
+
+                        if (latestCommitInfo.length < 2 || !latestCommitInfo[0]) {
+                            error('Could not read the latest commit SHA from the PR checkout.')
+                        }
+
+                        env.NOTIFY_COMMIT_SHA = latestCommitInfo[0].trim()
+                        def latestCommitEmail = latestCommitInfo.length > 1 ? latestCommitInfo[1].trim() : ''
+
+                        // Fetch the PR creator/title and the latest commit's GitHub author login.
+                        // The login lets us use the same username-to-email mapping for both people.
+                        withCredentials([
+                            usernamePassword(
+                                credentialsId: 'github-pat',
+                                usernameVariable: 'GITHUB_USERNAME',
+                                passwordVariable: 'GITHUB_TOKEN'
+                            )
+                        ]) {
+                            sh(script: '''
+                                set -eu
+
+                                API_URL=$(printf '%s' "$CHANGE_URL" |
+                                    sed -E 's#^https://github[.]com/([^/]+)/([^/]+)/pull/([0-9]+)/?.*$#https://api.github.com/repos/\\1/\\2/pulls/\\3#')
+
+                                case "$API_URL" in
+                                    https://api.github.com/repos/*/*/pulls/*) ;;
+                                    *) echo "ERROR: Invalid GitHub PR URL: $CHANGE_URL" >&2; exit 1 ;;
+                                esac
+
+                                REPO_API_URL="${API_URL%/pulls/*}"
+
+                                curl --fail --silent --show-error \
+                                    -H "Authorization: Bearer $GITHUB_TOKEN" \
+                                    -H "Accept: application/vnd.github+json" \
+                                    -H "X-GitHub-Api-Version: 2022-11-28" \
+                                    "$API_URL" \
+                                    -o notification_pr.json
+
+                                # If GitHub cannot associate the commit with an account,
+                                # keep an empty commit-author login and use the Git email fallback.
+                                if ! curl --fail --silent --show-error \
+                                    -H "Authorization: Bearer $GITHUB_TOKEN" \
+                                    -H "Accept: application/vnd.github+json" \
+                                    -H "X-GitHub-Api-Version: 2022-11-28" \
+                                    "$REPO_API_URL/commits/$NOTIFY_COMMIT_SHA" \
+                                    -o notification_commit.json; then
+                                    printf '{}\\n' > notification_commit.json
+                                fi
+
+                                python3 - <<'PYTHON'
+import json
+import os
+
+with open('notification_pr.json', 'r', encoding='utf-8') as f:
+    pr = json.load(f)
+
+expected_pr = str(os.environ.get('CHANGE_ID', '')).strip()
+actual_pr = str(pr.get('number', '')).strip()
+if actual_pr != expected_pr:
+    raise SystemExit(f'PR number mismatch: expected {expected_pr}, received {actual_pr}')
+
+pr_author = (pr.get('user') or {}).get('login') or ''
+pr_title = pr.get('title') or ''
+if not pr_author:
+    raise SystemExit('GitHub PR API response did not contain the PR creator username.')
+
+try:
+    with open('notification_commit.json', 'r', encoding='utf-8') as f:
+        commit = json.load(f)
+    latest_author_login = ((commit.get('author') or {}).get('login')) or ''
+except Exception:
+    latest_author_login = ''
+
+with open('notification_pr_author.txt', 'w', encoding='utf-8') as f:
+    f.write(pr_author)
+with open('notification_pr_title.txt', 'w', encoding='utf-8') as f:
+    f.write(pr_title)
+with open('notification_commit_author.txt', 'w', encoding='utf-8') as f:
+    f.write(latest_author_login)
+PYTHON
+                            ''')
+                        }
+
+                        def prAuthor = readFile('notification_pr_author.txt').trim()
+                        def prTitle = readFile('notification_pr_title.txt').trim()
+                        def latestAuthorLogin = readFile('notification_commit_author.txt').trim()
+
+                        // Find mapping keys case-insensitively.
+                        def mappedEmailFor = { String username ->
+                            if (!username) {
+                                return null
+                            }
+                            def entry = authorEmailMap.find { key, value ->
+                                key.equalsIgnoreCase(username)
+                            }
+                            return entry?.value
+                        }
+
+                        def prAuthorEmail = mappedEmailFor(prAuthor)
+                        def latestAuthorMappedEmail = mappedEmailFor(latestAuthorLogin)
+
+                        // Prefer the mapping for the latest author; otherwise use git %ae.
+                        def latestAuthorEmail = latestAuthorMappedEmail ?: latestCommitEmail
+
+                        // Deduplicate addresses (case-insensitively).
+                        // If PR creator and latest author are the same GitHub account,
+                        // both use the same mapping and therefore produce one recipient.
+                        def recipientsByEmail = [:]
+                        def addRecipient = { String candidateEmail ->
+                            if (candidateEmail?.trim() && candidateEmail.contains('@')) {
+                                def cleanEmail = candidateEmail.trim()
+                                def normalizedEmail = cleanEmail.toLowerCase()
+                                if (!recipientsByEmail.containsKey(normalizedEmail)) {
+                                    recipientsByEmail[normalizedEmail] = cleanEmail
+                                }
+                            }
+                        }
+
+                        if (prAuthorEmail) {
+                            addRecipient(prAuthorEmail)
+                        } else {
+                            echo "WARNING: No email mapping found for PR creator '${prAuthor}'"
+                        }
+
+                        if (latestAuthorEmail) {
+                            addRecipient(latestAuthorEmail)
+                        } else {
+                            echo "WARNING: No email address found for latest commit author '${latestAuthorLogin ?: 'unknown'}'"
+                        }
+
+                        def recipients = recipientsByEmail.values().join(',')
+
+                        if (!recipients) {
+                            echo 'WARNING: No notification recipients were resolved. No email was sent.'
+                        } else {
+                            def finalStatus = currentBuild.currentResult ?: 'UNKNOWN'
+                            def failureDetails = ''
+
+                            if (finalStatus == 'FAILURE') {
+                                // Email-ext expands this token into the last 60 console-log lines.
+                                failureDetails = '''
+Failure details (last 60 console lines):
+${BUILD_LOG, maxLines=60, escapeHtml=false}
+'''
+                            } else {
+                                failureDetails = 'Failure details: Not applicable.'
+                            }
+
+                            def emailSubject = "[Jenkins] ${finalStatus}: ${env.GIT_REPO_NAME} PR #${env.CHANGE_ID}"
+                            def emailBody = """Hello,
+
+The Jenkins pipeline for the following Pull Request has completed.
+
+Repository: ${env.GIT_REPO_NAME}
+PR Number: #${env.CHANGE_ID}
+PR Title: ${prTitle}
+PR Creator: ${prAuthor}
+Latest Commit Author: ${latestAuthorLogin ?: 'Not associated with a GitHub account'}
+Pipeline Status: ${finalStatus}
+Build Number: ${env.BUILD_NUMBER}
+Build URL: ${env.BUILD_URL}
+
+${failureDetails}
+
+Regards,
+Jenkins CI
+"""
+
+                            echo "Sending pipeline notification to: ${recipients}"
+                            emailext(
+                                to: recipients,
+                                subject: emailSubject,
+                                body: emailBody,
+                                mimeType: 'text/plain'
+                            )
+                            echo 'PR pipeline notification email sent.'
+                        }
+                    } catch (Exception notificationError) {
+                        // A notification problem must not overwrite the actual pipeline result.
+                        echo "WARNING: PR email notification could not be sent: ${notificationError.message}"
+                    }
+                } else {
+                    echo 'Not a pull-request build; PR email notification skipped.'
                 }
             }
         }
