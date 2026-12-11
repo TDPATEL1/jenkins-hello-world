@@ -240,3 +240,208 @@ jobs:
           chmod +x tests/test_hello.sh
 
           bash tests/test_hello.sh
+
+          
+  # ==========================================
+  # JOB 4: EMAIL NOTIFICATIONS
+  # ==========================================
+
+  notify:
+    name: Email Notifications
+    runs-on: self-hosted
+
+    needs: [build, upload, test]
+
+    # Run even when build, upload, or tests fail.
+    # Skip fork PRs because GitHub does not expose repository
+    # secrets to workflows triggered by fork pull requests.
+    if: >-
+      ${{ always() &&
+          (github.event_name != 'pull_request' ||
+           github.event.pull_request.head.repo.full_name == github.repository) }}
+
+    env:
+      SMTP_SERVER: ${{ secrets.SMTP_SERVER }}
+      SMTP_PORT: ${{ secrets.SMTP_PORT }}
+      SMTP_USERNAME: ${{ secrets.SMTP_USERNAME }}
+      SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
+
+      COMMIT_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+      BASE_SHA: ${{ github.event.pull_request.base.sha || github.sha }}
+
+      BUILD_RESULT: ${{ needs.build.result }}
+      UPLOAD_RESULT: ${{ needs.upload.result }}
+      TEST_RESULT: ${{ needs.test.result }}
+      TEST_RUN: ${{ needs.build.outputs.test_run }}
+
+    steps:
+      # Checkout the trusted base commit to read .repoowner.
+      - name: Checkout Repository Owner Configuration
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.base.sha || github.sha }}
+          fetch-depth: 0
+
+      - name: Resolve Email Recipients
+        id: recipients
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if [[ ! -f .repoowner ]]; then
+            echo "ERROR: .repoowner file not found"
+            exit 1
+          fi
+
+          # Read repository owner email.
+          REPO_OWNER_EMAIL=$(tr -d '[:space:]' < .repoowner)
+
+          if [[ -z "$REPO_OWNER_EMAIL" ]]; then
+            echo "ERROR: Repository owner email is empty"
+            exit 1
+          fi
+
+          # Get the actual latest commit from the PR head
+          # or the pushed commit on main.
+          if ! git cat-file -e "${COMMIT_SHA}^{commit}" 2>/dev/null; then
+            git fetch origin "$COMMIT_SHA" --depth=1
+          fi
+
+          COMMITTER_EMAIL=$(git show -s --format='%ce' "$COMMIT_SHA")
+
+          if [[ -z "$COMMITTER_EMAIL" ]]; then
+            echo "ERROR: Could not identify committer email"
+            exit 1
+          fi
+
+          # Validate both email addresses.
+          python3 - "$COMMITTER_EMAIL" "$REPO_OWNER_EMAIL" <<'PY'
+          import re
+          import sys
+
+          for email in sys.argv[1:]:
+              if not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", email):
+                  raise SystemExit(f"Invalid email address: {email}")
+          PY
+
+          # Deduplicate addresses case-insensitively.
+          RECIPIENTS=$(python3 - "$COMMITTER_EMAIL" "$REPO_OWNER_EMAIL" <<'PY'
+          import sys
+
+          emails = []
+          seen = set()
+
+          for email in sys.argv[1:]:
+              email = email.strip()
+              key = email.lower()
+
+              if key not in seen:
+                  seen.add(key)
+                  emails.append(email)
+
+          print(",".join(emails))
+          PY
+          )
+
+          echo "committer_email=$COMMITTER_EMAIL" >> "$GITHUB_OUTPUT"
+          echo "repo_owner_email=$REPO_OWNER_EMAIL" >> "$GITHUB_OUTPUT"
+          echo "recipients=$RECIPIENTS" >> "$GITHUB_OUTPUT"
+
+          echo "Committer: $COMMITTER_EMAIL"
+          echo "Repository owner: $REPO_OWNER_EMAIL"
+          echo "Final recipients: $RECIPIENTS"
+
+      - name: Send Pipeline Email
+        shell: bash
+        env:
+          COMMITTER_EMAIL: ${{ steps.recipients.outputs.committer_email }}
+          REPO_OWNER_EMAIL: ${{ steps.recipients.outputs.repo_owner_email }}
+          RECIPIENTS: ${{ steps.recipients.outputs.recipients }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          REPOSITORY: ${{ github.repository }}
+          RUN_NUMBER: ${{ github.run_number }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+
+          python3 <<'PY'
+          import os
+          import smtplib
+          import ssl
+          from email.message import EmailMessage
+
+          build = os.environ["BUILD_RESULT"]
+          upload = os.environ["UPLOAD_RESULT"]
+          test = os.environ["TEST_RESULT"]
+          test_run = os.environ.get("TEST_RUN", "")
+
+          results = [build, upload, test]
+
+          if "failure" in results:
+              overall = "FAILURE"
+          elif "cancelled" in results:
+              overall = "CANCELLED"
+          else:
+              overall = "SUCCESS"
+
+          recipients = [
+              email for email in os.environ["RECIPIENTS"].split(",")
+              if email
+          ]
+
+          subject = (
+              f"[GitHub Actions] {overall}: "
+              f"{os.environ['REPOSITORY']}"
+          )
+
+          pr_number = os.environ.get("PR_NUMBER", "")
+
+          if pr_number:
+              subject += f" PR #{pr_number}"
+
+          message = EmailMessage()
+          message["From"] = os.environ["SMTP_USERNAME"]
+          message["To"] = ", ".join(recipients)
+          message["Subject"] = subject
+
+          message.set_content(f"""
+          Hello,
+
+          The GitHub Actions pipeline has completed.
+
+          Repository: {os.environ['REPOSITORY']}
+          PR Number: {pr_number or 'Not applicable'}
+
+          Committer Email: {os.environ['COMMITTER_EMAIL']}
+          Repository Owner Email: {os.environ['REPO_OWNER_EMAIL']}
+
+          Build Status: {build}
+          Upload Status: {upload}
+          Automated Tests Status: {test}
+          TEST_RUN Setting: {test_run or 'Not available'}
+
+          Overall Pipeline Status: {overall}
+
+          Workflow Run: #{os.environ['RUN_NUMBER']}
+          Workflow URL: {os.environ['RUN_URL']}
+
+          Regards,
+          GitHub Actions CI
+          """)
+
+          with smtplib.SMTP_SSL(
+              os.environ["SMTP_SERVER"],
+              int(os.environ["SMTP_PORT"]),
+              context=ssl.create_default_context()
+          ) as server:
+
+              server.login(
+                  os.environ["SMTP_USERNAME"],
+                  os.environ["SMTP_PASSWORD"]
+              )
+
+              server.send_message(message)
+
+          print(f"Email successfully sent to: {recipients}")
+          print(f"Overall pipeline status: {overall}")
+          PY
