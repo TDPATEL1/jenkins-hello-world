@@ -33,16 +33,94 @@ jobs:
     env:
       VERSION: 1.0.0.3
       GIT_REPO_NAME: Jenkins-hello-world
+      JFROG_URL: ${{ secrets.JFROG_URL }}
+      JFROG_TOKEN: ${{ secrets.JFROG_TOKEN }}
+      REPO: jenkins-artifacts
 
     steps:
       - name: Checkout Repository
         uses: actions/checkout@v4
+        with:
+          submodules: recursive
 
       - name: Check GCC
         run: gcc --version
 
+      - name: Resolve Third-party Static Library
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          echo "Initializing thirdparty submodule..."
+          git submodule sync --recursive
+          git submodule update --init --recursive
+
+          PR_THIRDPARTY_COMMIT=$(git ls-tree HEAD thirdparty | awk '{print $3}')
+          if [[ -z "$PR_THIRDPARTY_COMMIT" ]]; then
+            echo "ERROR: Could not find thirdparty submodule entry in HEAD."
+            exit 1
+          fi
+
+          # Compare this build's submodule pointer with the latest main pointer.
+          git fetch origin main --depth=1
+          MAIN_THIRDPARTY_COMMIT=$(git ls-tree FETCH_HEAD thirdparty | awk '{print $3}')
+          if [[ -z "$MAIN_THIRDPARTY_COMMIT" ]]; then
+            echo "ERROR: Could not find thirdparty submodule entry on origin/main."
+            exit 1
+          fi
+
+          echo "Build checkout thirdparty SHA: $PR_THIRDPARTY_COMMIT"
+          echo "Latest main thirdparty SHA:    $MAIN_THIRDPARTY_COMMIT"
+
+          echo "THIRDPARTY_COMMIT=$PR_THIRDPARTY_COMMIT" >> "$GITHUB_ENV"
+
+          mkdir -p build
+          LIBRARY_URL="${JFROG_URL%/}/artifactory/${REPO}/thirdparty-libraries/${PR_THIRDPARTY_COMMIT}/thirdparty.a"
+
+          # Reuse the cached library only when the submodule SHA matches main.
+          if [[ "$PR_THIRDPARTY_COMMIT" == "$MAIN_THIRDPARTY_COMMIT" ]]; then
+            echo "Submodule SHA matches latest main. Checking JFrog cache..."
+            HTTP_CODE=$(curl --silent --show-error \
+              -H "Authorization: Bearer ${JFROG_TOKEN}" \
+              -w '%{http_code}' \
+              -o build/thirdparty.a \
+              "$LIBRARY_URL" || true)
+
+            if [[ "$HTTP_CODE" == "200" && -s build/thirdparty.a ]]; then
+              echo "Matching static library found in JFrog. Reusing it."
+            elif [[ "$HTTP_CODE" == "404" ]]; then
+              echo "Matching library is missing from JFrog. Building it now."
+              rm -f build/thirdparty.a
+              gcc -c thirdparty/file2.c -o build/file2.o
+              ar rcs build/thirdparty.a build/file2.o
+              curl --fail --silent --show-error \
+                -H "Authorization: Bearer ${JFROG_TOKEN}" \
+                -T build/thirdparty.a \
+                "$LIBRARY_URL"
+            else
+              echo "ERROR: JFrog download failed (HTTP ${HTTP_CODE})." >&2
+              exit 1
+            fi
+          else
+            echo "Submodule SHA differs from latest main. Building a new static library."
+            gcc -c thirdparty/file2.c -o build/file2.o
+            ar rcs build/thirdparty.a build/file2.o
+            curl --fail --silent --show-error \
+              -H "Authorization: Bearer ${JFROG_TOKEN}" \
+              -T build/thirdparty.a \
+              "$LIBRARY_URL"
+          fi
+
+          test -s build/thirdparty.a
+          echo "Resolved library:"
+          ls -lh build/thirdparty.a
+
       - name: Compile C Program
-        run: gcc -Wall -Wextra hello.c -o a.out
+        shell: bash
+        run: |
+          set -euo pipefail
+          gcc -Wall -Wextra hello.c -Ithirdparty build/thirdparty.a -o a.out
+          ./a.out
 
       - name: Build Metadata
         id: metadata
@@ -107,13 +185,16 @@ jobs:
 
           mkdir -p package
 
-          cp a.out "package/$ARTIFACT_NAME"
+          cp a.out package/a.out
 
           cat > package/manifest.json <<EOF
           {
             "timestamp": "$BUILD_TIMESTAMP",
             "$GIT_REPO_NAME": {
               "commit": "$COMMIT_FULL"
+            },
+            "third-party": {
+              "commit": "$THIRDPARTY_COMMIT"
             }
           }
           EOF
@@ -127,10 +208,7 @@ jobs:
               "w",
               compression=zipfile.ZIP_DEFLATED
           ) as z:
-              z.write(
-                  "package/" + os.environ["ARTIFACT_NAME"],
-                  os.environ["ARTIFACT_NAME"]
-              )
+              z.write("package/a.out", "a.out")
               z.write("package/manifest.json", "manifest.json")
           '
 
@@ -228,7 +306,8 @@ jobs:
 
           unzip -o "$ZIP_NAME"
 
-          mv "$ARTIFACT_NAME" a.out
+          test -s a.out
+          test -s manifest.json
 
           chmod +x a.out
 
