@@ -1,4 +1,3 @@
-
 #!/bin/bash
 set -euo pipefail
 
@@ -8,6 +7,7 @@ EXECUTABLE="./a.out"
 echo "=========================================="
 echo "Starting Hello World Output Test"
 echo "=========================================="
+
 
 # Generate expected output from all simple printf statements
 EXPECTED=$(python3 - <<'PY'
@@ -33,6 +33,9 @@ for statement in matches:
     sys.stdout.write(ast.literal_eval(statement))
 PY
 )
+
+# Include expected output from third-party static library
+EXPECTED="${EXPECTED}"$'\n'"Hello from thirdparty static library!"
 
 # Execute the compiled C program
 ACTUAL=$("$EXECUTABLE")

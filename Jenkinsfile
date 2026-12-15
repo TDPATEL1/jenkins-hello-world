@@ -246,7 +246,97 @@ PY
                 }
 
                 // ----------------------------------
-                // 3. Compile C Program
+                // 3. Resolve Third-party Static Library
+                // ----------------------------------
+                stage('Resolve Third-party Static Library') {
+                    steps {
+                        withCredentials([
+                            usernamePassword(
+                                credentialsId: 'artifactory-creds',
+                                usernameVariable: 'ART_USER',
+                                passwordVariable: 'ART_PASS'
+                            )
+                        ]) {
+                            sh '''
+                                set -eu
+
+                                echo "Initializing thirdparty submodule..."
+                                git submodule sync --recursive
+                                git submodule update --init --recursive
+
+                                # Read the exact gitlink SHA recorded by this build's checkout.
+                                PR_THIRDPARTY_COMMIT=$(git ls-tree HEAD thirdparty | awk '{print $3}')
+                                if [ -z "$PR_THIRDPARTY_COMMIT" ]; then
+                                    echo "ERROR: Could not find thirdparty submodule entry in HEAD."
+                                    exit 1
+                                fi
+
+                                # Fetch the latest main branch, then read its recorded submodule SHA.
+                                git fetch origin +refs/heads/main:refs/remotes/origin/main
+                                MAIN_THIRDPARTY_COMMIT=$(git ls-tree refs/remotes/origin/main thirdparty | awk '{print $3}')
+                                if [ -z "$MAIN_THIRDPARTY_COMMIT" ]; then
+                                    echo "ERROR: Could not find thirdparty submodule entry on origin/main."
+                                    exit 1
+                                fi
+
+                                echo "Build checkout thirdparty SHA: $PR_THIRDPARTY_COMMIT"
+                                echo "Latest main thirdparty SHA:    $MAIN_THIRDPARTY_COMMIT"
+
+                                # Save the exact submodule commit for manifest generation.
+                                echo "$PR_THIRDPARTY_COMMIT" > thirdparty_commit.txt
+
+                                LIBRARY_URL="$ARTIFACTORY_URL/$REPO/thirdparty-libraries/$PR_THIRDPARTY_COMMIT/thirdparty.a"
+                                mkdir -p build
+                                rm -f build/thirdparty.a
+
+                                # Reuse a matching library only when the submodule SHA matches main.
+                                if [ "$PR_THIRDPARTY_COMMIT" = "$MAIN_THIRDPARTY_COMMIT" ]; then
+                                    echo "Submodule SHA matches latest main. Checking JFrog for cached library..."
+
+                                    HTTP_CODE=$(curl --silent --show-error \
+                                        -u "$ART_USER:$ART_PASS" \
+                                        -w '%{http_code}' \
+                                        -o build/thirdparty.a \
+                                        "$LIBRARY_URL" || true)
+
+                                    if [ "$HTTP_CODE" = "200" ] && [ -s build/thirdparty.a ]; then
+                                        echo "Matching static library found in JFrog. Reusing it."
+                                    elif [ "$HTTP_CODE" = "404" ]; then
+                                        echo "Matching library is missing from JFrog. Building it now."
+                                        rm -f build/thirdparty.a
+                                        gcc -c thirdparty/file2.c -o build/file2.o
+                                        ar rcs build/thirdparty.a build/file2.o
+                                        curl --fail --silent --show-error \
+                                            -u "$ART_USER:$ART_PASS" \
+                                            -T build/thirdparty.a \
+                                            "$LIBRARY_URL"
+                                        echo "New static library uploaded to JFrog."
+                                    else
+                                        echo "ERROR: JFrog download failed (HTTP $HTTP_CODE)." >&2
+                                        rm -f build/thirdparty.a
+                                        exit 1
+                                    fi
+                                else
+                                    echo "Submodule SHA differs from latest main. Building a new static library."
+                                    gcc -c thirdparty/file2.c -o build/file2.o
+                                    ar rcs build/thirdparty.a build/file2.o
+                                    curl --fail --silent --show-error \
+                                        -u "$ART_USER:$ART_PASS" \
+                                        -T build/thirdparty.a \
+                                        "$LIBRARY_URL"
+                                    echo "New static library uploaded to JFrog."
+                                fi
+
+                                test -s build/thirdparty.a
+                                echo "Resolved library:"
+                                ls -lh build/thirdparty.a
+                            '''
+                        }
+                    }
+                }
+
+                // ----------------------------------
+                // 4. Compile and Run C Program
                 // ----------------------------------
                 stage('Compile C Program') {
                     steps {
@@ -254,7 +344,7 @@ PY
                             set -eu
 
                             gcc --version
-                            gcc hello.c -o a.out
+                            gcc hello.c -Ithirdparty build/thirdparty.a -o a.out
 
                             ./a.out
                         '''
@@ -262,7 +352,7 @@ PY
                 }
 
                 // ----------------------------------
-                // 4. Prepare Artifact Package
+                // 5. Prepare Artifact Package
                 // ----------------------------------
                 stage('Prepare Artifact Package') {
                     steps {
@@ -272,13 +362,17 @@ PY
                             rm -rf package
                             mkdir -p package
 
-                            cp a.out "package/$ARTIFACT_NAME"
+                            cp a.out package/a.out
+                            THIRDPARTY_COMMIT=$(cat thirdparty_commit.txt)
 
                             cat > package/manifest.json <<EOF
 {
     "timestamp": "$BUILD_TIMESTAMP",
     "$GIT_REPO_NAME": {
         "commit": "$COMMIT_FULL"
+    },
+    "third-party": {
+        "commit": "$THIRDPARTY_COMMIT"
     }
 }
 EOF
@@ -286,10 +380,7 @@ EOF
                             test -s package/manifest.json
 
                             cd package
-
-                            jar --create --file "../$ZIP_NAME" \
-                                "$ARTIFACT_NAME" manifest.json
-
+                            jar --create --file "../$ZIP_NAME" a.out manifest.json
                             cd ..
 
                             echo "Package contents:"
@@ -304,7 +395,7 @@ EOF
                     publishChecks(
                         name: 'Jenkins / Build',
                         title: 'Build Successful',
-                        summary: 'C program compiled and artifact package created successfully.',
+                        summary: 'C application linked with the resolved third-party static library; ZIP package created successfully.',
                         status: 'COMPLETED',
                         conclusion: 'SUCCESS',
                         detailsURL: env.BUILD_URL
@@ -363,7 +454,7 @@ EOF
                     publishChecks(
                         name: 'Jenkins / Upload Artifact',
                         title: 'Artifact Upload Successful',
-                        summary: 'Artifact uploaded to JFrog successfully.',
+                        summary: 'Application ZIP uploaded to the JFrog PR/ or master/ folder successfully.',
                         status: 'COMPLETED',
                         conclusion: 'SUCCESS',
                         detailsURL: env.BUILD_URL
@@ -437,7 +528,10 @@ EOF
 
                             unzip -o "$ZIP_NAME" -d test-package
 
-                            mv "test-package/$ARTIFACT_NAME" a.out
+                            test -s test-package/a.out
+                            test -s test-package/manifest.json
+
+                            mv test-package/a.out a.out
 
                             chmod +x a.out
                         '''
