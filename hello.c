@@ -1,4 +1,5 @@
 #include <stdio.h>
+#include "thirdparty/file2.h"
 
 int main() {
     printf("========================================\n");
@@ -6,6 +7,7 @@ int main() {
     printf("Hello World - version 8\n");
     printf("This is a C language program.\n");
     printf("========================================\n");
+    thirdparty_function();
     return 0;
 }
 // Testing automatic Jenkins build trigger
