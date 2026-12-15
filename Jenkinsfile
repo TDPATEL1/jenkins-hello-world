@@ -38,7 +38,7 @@ pipeline {
                             env.COMMIT_SHORT = env.COMMIT_FULL.take(7)
 
                             if (env.CHANGE_ID) {
-                                env.ARTIFACT_FOLDER = "PR-${env.CHANGE_ID}"
+                                env.ARTIFACT_FOLDER = 'PR'
                                 env.BUILD_TYPE      = "PR-${env.CHANGE_ID}"
                             } else if (env.BRANCH_NAME == 'main') {
                                 env.ARTIFACT_FOLDER = 'master'
@@ -433,7 +433,7 @@ EOF
                         curl --fail --silent --show-error \
                             -u "$ART_USER:$ART_PASS" \
                             -T "$ZIP_NAME" \
-                            "$ARTIFACTORY_URL/$REPO/application-builds/$ARTIFACT_FOLDER/$ZIP_NAME"
+                            "$ARTIFACTORY_URL/$REPO/$ARTIFACT_FOLDER/$ZIP_NAME"
 
                         echo "Artifact uploaded successfully!"
                     '''
@@ -442,7 +442,7 @@ EOF
                 // Display Artifactory link on Jenkins build status page
                 script {
                     def artifactUrl =
-                        "http://localhost:8082/ui/repos/tree/General/${REPO}/application-builds/${ARTIFACT_FOLDER}/${ZIP_NAME}"
+                        "http://localhost:8082/ui/repos/tree/General/${REPO}/${ARTIFACT_FOLDER}/${ZIP_NAME}"
 
                     currentBuild.description =
                         "<a href='${artifactUrl}' target='_blank'>View Artifact in Artifactory</a>"
@@ -454,7 +454,7 @@ EOF
                     publishChecks(
                         name: 'Jenkins / Upload Artifact',
                         title: 'Artifact Upload Successful',
-                        summary: 'Application ZIP uploaded to JFrog application-builds successfully.',
+                        summary: 'Application ZIP uploaded to the JFrog PR/ or master/ folder successfully.',
                         status: 'COMPLETED',
                         conclusion: 'SUCCESS',
                         detailsURL: env.BUILD_URL
@@ -502,7 +502,7 @@ EOF
                             sh '''
                                 set -eu
 
-                                DOWNLOAD_URL="$ARTIFACTORY_URL/$REPO/application-builds/$ARTIFACT_FOLDER/$ZIP_NAME"
+                                DOWNLOAD_URL="$ARTIFACTORY_URL/$REPO/$ARTIFACT_FOLDER/$ZIP_NAME"
 
                                 curl --fail --silent --show-error \
                                     -u "$ART_USER:$ART_PASS" \
