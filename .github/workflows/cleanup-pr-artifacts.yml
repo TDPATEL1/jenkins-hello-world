@@ -1,4 +1,3 @@
-
 name: Cleanup Old PR Artifacts
 
 on:
@@ -30,7 +29,9 @@ jobs:
       REPO: jenkins-artifacts
       GITHUB_TOKEN: ${{ github.token }}
       GITHUB_REPOSITORY: ${{ github.repository }}
-      DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run || false }}
+      # Default to dry-run ('true') on scheduled runs until deletion is verified.
+      # Once verified, replace 'true' at the end with 'false' for automated live cleanup.
+      DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && format('{0}', inputs.dry_run) || 'true' }}
 
     steps:
       - name: Delete Old Closed PR Artifacts
@@ -43,29 +44,41 @@ jobs:
           echo "======================================"
 
           python3 <<'PYTHON'
+          from datetime import datetime, timedelta, timezone
           import json
           import os
           import re
           import sys
-          import urllib.request
           import urllib.error
+          import urllib.request
           from urllib.parse import quote
 
           # ==========================================
-          # CONFIGURATION
+          # CONFIGURATION AND SAFETY CONSTANTS
           # ==========================================
+
+          RETENTION_DAYS = 7
+          PROTECTED_BRANCHES = {"main", "master"}
+          PR_FILENAME_RE = re.compile(r"^[^_/\\]+_PR-(\d+)_.+\.zip$")
+          PROTECTED_TOKEN_RE = re.compile(
+              r"(?:^|[_\-/])(main|master)(?:[_\-.]|$)",
+              re.IGNORECASE,
+          )
 
           jfrog_url = os.environ["JFROG_URL"].rstrip("/")
           jfrog_token = os.environ["JFROG_TOKEN"]
-          repo = os.environ["REPO"]
+          repo = os.environ["REPO"].strip()
 
           github_token = os.environ["GITHUB_TOKEN"]
           github_repo = os.environ["GITHUB_REPOSITORY"]
 
-          dry_run = os.environ.get("DRY_RUN", "false").lower() == "true"
+          dry_run = os.environ.get("DRY_RUN", "true").lower() == "true"
 
           if not jfrog_url or not jfrog_token:
               sys.exit("ERROR: JFrog credentials are missing.")
+
+          if not repo:
+              sys.exit("ERROR: Target repository is missing.")
 
           if not github_token or "/" not in github_repo:
               sys.exit("ERROR: GitHub configuration is invalid.")
@@ -80,7 +93,96 @@ jobs:
 
           print(f"Repository: {repo}")
           print(f"Artifactory URL: {artifactory_base}")
+          print(f"Retention threshold: strictly > {RETENTION_DAYS} days")
           print(f"Dry run: {dry_run}")
+
+          # ==========================================
+          # TIMESTAMP & ELIGIBILITY HELPERS
+          # ==========================================
+
+          def parse_utc_timestamp(raw_ts):
+              if not isinstance(raw_ts, str):
+                  return None
+              ts = raw_ts.strip()
+              if not ts:
+                  return None
+              if ts.endswith("Z"):
+                  ts = ts[:-1] + "+00:00"
+              else:
+                  ts = re.sub(r"([+-]\d{2})(\d{2})$", r"\1:\2", ts)
+              try:
+                  dt = datetime.fromisoformat(ts)
+              except ValueError:
+                  return None
+              if dt.tzinfo is None:
+                  return None
+              return dt.astimezone(timezone.utc)
+
+          def evaluate_artifact(artifact, pulls, now_utc):
+              item_repo = str(artifact.get("repo") or repo).strip()
+              name = str(artifact.get("name") or "").strip()
+              path = str(artifact.get("path") or "").strip()
+              created_raw = artifact.get("created")
+
+              if not name or not path:
+                  return False, "Missing artifact path or filename."
+
+              if item_repo != repo:
+                  return False, f"Repository mismatch ({item_repo} != {repo})."
+
+              if "/" in name or "\\" in name or ".." in name:
+                  return False, "Unsafe characters in artifact filename."
+
+              # Rule 1: Explicit protection for main/master branches
+              path_segments = [seg.lower() for seg in path.strip("/").split("/") if seg]
+              if any(seg in PROTECTED_BRANCHES for seg in path_segments):
+                  return False, f"Protected main/master branch path: {path}"
+
+              if PROTECTED_TOKEN_RE.search(name):
+                  return False, f"Protected main/master branch artifact: {name}"
+
+              # Rule 2: PR-only cleanup inside the project PR folder
+              if path != "PR":
+                  return False, f"Artifact path '{path}' is outside PR folder."
+
+              if not name.lower().endswith(".zip"):
+                  return False, "Artifact is not a .zip archive."
+
+              match = PR_FILENAME_RE.match(name)
+              if not match:
+                  return False, "No valid PR-<number> identifier in filename (possible feature/unknown branch)."
+
+              pr_number = int(match.group(1))
+              if pr_number <= 0:
+                  return False, f"Invalid PR number: {pr_number}"
+
+              # Rule 3 & 4: Strict > 7 days retention with valid UTC timestamp
+              created_dt = parse_utc_timestamp(created_raw)
+              if created_dt is None:
+                  return False, f"Invalid or missing created timestamp: {created_raw!r}"
+
+              age = now_utc - created_dt
+              if age < timedelta(0):
+                  return False, f"Invalid future created timestamp: {created_raw!r}"
+
+              age_days = age.total_seconds() / 86400.0
+              if age <= timedelta(days=RETENTION_DAYS):
+                  return False, f"Artifact age ({age_days:.2f}d) is <= {RETENTION_DAYS} days."
+
+              # Verify PR status on GitHub (fail-closed if unknown/open)
+              pr = pulls.get(pr_number)
+              if pr is None:
+                  return False, f"PR #{pr_number} not found on GitHub; skipping uncertain branch."
+
+              head_ref = str((pr.get("head") or {}).get("ref") or "").strip().lower()
+              if head_ref in PROTECTED_BRANCHES:
+                  return False, f"PR #{pr_number} head branch '{head_ref}' is protected."
+
+              pr_state = pr.get("state", "unknown")
+              if pr_state != "closed":
+                  return False, f"PR #{pr_number} is {pr_state} (not closed)."
+
+              return True, f"PR #{pr_number} is closed and age is {age_days:.2f}d (> {RETENTION_DAYS}d)."
 
           # ==========================================
           # API REQUEST FUNCTION
@@ -93,7 +195,6 @@ jobs:
               data=None,
               content_type="application/json"
           ):
-
               headers = {
                   "Authorization": f"Bearer {token}",
                   "Accept": "application/json",
@@ -110,22 +211,15 @@ jobs:
               )
 
               try:
-                  with urllib.request.urlopen(
-                      request, timeout=60
-                  ) as response:
-
+                  with urllib.request.urlopen(request, timeout=60) as response:
                       body = response.read()
                       return json.loads(body) if body else None
 
               except urllib.error.HTTPError as error:
-                  details = error.read().decode(
-                      "utf-8", errors="replace"
-                  )
-
+                  details = error.read().decode("utf-8", errors="replace")
                   print(f"HTTP ERROR: {error.code}")
                   print(f"URL: {url}")
                   print(f"Response: {details[:2000]}")
-
                   raise
 
               except urllib.error.URLError as error:
@@ -138,18 +232,21 @@ jobs:
 
           print("\nSearching for PR artifacts older than 7 days...")
 
-          aql = (
-              'items.find({'
-              f'"repo":{json.dumps(repo)},'
-              '"path":"PR",'
-              '"name":{"$match":"*.zip"},'
-              '"created":{"$before":"7d"}'
-              '}).include("name","path","created")'
+          now_utc = datetime.now(timezone.utc)
+          cutoff_utc = (now_utc - timedelta(days=RETENTION_DAYS)).strftime(
+              "%Y-%m-%dT%H:%M:%S.000Z"
           )
 
-          aql_url = (
-              f"{artifactory_base}/api/search/aql"
+          aql = (
+              "items.find({"
+              f"\"repo\":{json.dumps(repo)},"
+              "\"path\":\"PR\","
+              "\"name\":{\"$match\":\"*.zip\"},"
+              f"\"created\":{{\"$lt\":{json.dumps(cutoff_utc)}}}"
+              "}).include(\"repo\",\"path\",\"name\",\"created\")"
           )
+
+          aql_url = f"{artifactory_base}/api/search/aql"
 
           result = api_request(
               aql_url,
@@ -159,9 +256,9 @@ jobs:
               content_type="text/plain"
           )
 
-          artifacts = result.get("results", [])
+          artifacts = (result or {}).get("results", [])
 
-          print(f"Old PR artifacts found: {len(artifacts)}")
+          print(f"Candidate PR artifacts returned by AQL: {len(artifacts)}")
 
           if not artifacts:
               print("No old PR artifacts found.")
@@ -177,14 +274,13 @@ jobs:
           page = 1
 
           while True:
-
               url = (
                   f"https://api.github.com/repos/"
                   f"{owner}/{repository}"
                   f"/pulls?state=all&per_page=100&page={page}"
               )
 
-              data = api_request(url, github_token)
+              data = api_request(url, github_token) or []
 
               for pr in data:
                   pulls[pr["number"]] = pr
@@ -197,72 +293,36 @@ jobs:
           print(f"GitHub PRs checked: {len(pulls)}")
 
           # ==========================================
-          # JOB 3: CHECK PR STATUS AND DELETE ARTIFACTS
+          # JOB 3: VALIDATE AND DELETE ELIGIBLE ARTIFACTS
           # ==========================================
 
           print("\nChecking artifact eligibility...")
 
+          would_delete = 0
           deleted = 0
           skipped = 0
           failed = 0
 
           for artifact in artifacts:
-
-              name = artifact["name"]
-              path = artifact["path"]
+              name = str(artifact.get("name") or "")
+              path = str(artifact.get("path") or "")
 
               print("\n--------------------------------------")
-              print(f"Artifact: {name}")
+              print(f"Artifact: {path}/{name}")
               print(f"Created: {artifact.get('created')}")
 
-              # Only process files directly inside PR folder
-              if path != "PR":
-                  print("Skipping: Artifact is outside PR root.")
-                  skipped += 1
-                  continue
-
-              # Extract PR number from artifact name
-              match = re.search(r"_PR-(\d+)_", name)
-
-              if not match:
-                  print("Skipping: PR number not found.")
-                  skipped += 1
-                  continue
-
-              pr_number = int(match.group(1))
-              pr = pulls.get(pr_number)
-
-              # Unknown PR: keep artifact
-              if pr is None:
-                  print(
-                      f"PR #{pr_number} not found. Keeping artifact."
-                  )
-                  skipped += 1
-                  continue
-
-              # Only delete artifacts of closed PRs
-              if pr["state"] != "closed":
-                  print(
-                      f"PR #{pr_number} is open. Keeping artifact."
-                  )
+              eligible, reason = evaluate_artifact(artifact, pulls, now_utc)
+              if not eligible:
+                  print(f"KEEP / SKIP: {reason}")
                   skipped += 1
                   continue
 
               artifact_path = f"{path}/{name}"
 
-              # ==========================================
-              # DRY RUN MODE
-              # ==========================================
-
               if dry_run:
-                  print(
-                      f"DRY RUN: Would delete {artifact_path}"
-                  )
+                  print(f"DRY RUN: Would delete {artifact_path} ({reason})")
+                  would_delete += 1
                   continue
-
-              # ==========================================
-              # ACTUAL DELETION
-              # ==========================================
 
               delete_url = (
                   f"{artifactory_base}/"
@@ -277,15 +337,11 @@ jobs:
                       method="DELETE",
                       content_type=None
                   )
-
-                  print(f"SUCCESS: Deleted {artifact_path}")
+                  print(f"DELETED: {artifact_path} ({reason})")
                   deleted += 1
 
               except Exception as error:
-                  print(
-                      f"FAILED: Could not delete {artifact_path}: "
-                      f"{error}"
-                  )
+                  print(f"FAILED: Could not delete {artifact_path}: {error}")
                   failed += 1
 
           # ==========================================
@@ -296,9 +352,10 @@ jobs:
           print("PR ARTIFACT CLEANUP SUMMARY")
           print("======================================")
 
-          print(f"Total old artifacts: {len(artifacts)}")
+          print(f"Total candidate artifacts: {len(artifacts)}")
+          print(f"Eligible (dry-run): {would_delete}")
           print(f"Deleted artifacts: {deleted}")
-          print(f"Skipped artifacts: {skipped}")
+          print(f"Skipped / kept artifacts: {skipped}")
           print(f"Failed deletions: {failed}")
 
           if dry_run:
@@ -310,5 +367,5 @@ jobs:
 
           if failed:
               sys.exit(1)
-
           PYTHON
+
