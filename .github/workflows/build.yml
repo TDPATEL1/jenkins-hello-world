@@ -41,6 +41,9 @@ jobs:
       - name: Checkout Repository
         uses: actions/checkout@v4
         with:
+          # For PR builds, use the PR branch's head commit (not GitHub's synthetic merge commit).
+          # For pushes, use the pushed commit.
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           submodules: recursive
 
       - name: Check GCC
@@ -55,66 +58,64 @@ jobs:
           git submodule sync --recursive
           git submodule update --init --recursive
 
-          PR_THIRDPARTY_COMMIT=$(git ls-tree HEAD thirdparty | awk '{print $3}')
-          if [[ -z "$PR_THIRDPARTY_COMMIT" ]]; then
-            echo "ERROR: Could not find thirdparty submodule entry in HEAD."
+          # Read the exact submodule gitlink SHA from the commit checked out above.
+          # For pull_request events, checkout is explicitly set to the PR head SHA.
+          THIRDPARTY_COMMIT=$(git ls-tree HEAD thirdparty | awk '{print $3}')
+          if [[ -z "$THIRDPARTY_COMMIT" ]]; then
+            echo "ERROR: Could not find thirdparty submodule entry in HEAD." >&2
             exit 1
           fi
 
-          # Compare this build's submodule pointer with the latest main pointer.
-          git fetch origin main --depth=1
-          MAIN_THIRDPARTY_COMMIT=$(git ls-tree FETCH_HEAD thirdparty | awk '{print $3}')
-          if [[ -z "$MAIN_THIRDPARTY_COMMIT" ]]; then
-            echo "ERROR: Could not find thirdparty submodule entry on origin/main."
-            exit 1
-          fi
+          echo "Build checkout thirdparty SHA: $THIRDPARTY_COMMIT"
+          echo "THIRDPARTY_COMMIT=$THIRDPARTY_COMMIT" >> "$GITHUB_ENV"
 
-          echo "Build checkout thirdparty SHA: $PR_THIRDPARTY_COMMIT"
-          echo "Latest main thirdparty SHA:    $MAIN_THIRDPARTY_COMMIT"
-
-          echo "THIRDPARTY_COMMIT=$PR_THIRDPARTY_COMMIT" >> "$GITHUB_ENV"
-
+          # Keep the existing JFrog repository and folder structure unchanged.
           mkdir -p build
-          LIBRARY_URL="${JFROG_URL%/}/artifactory/${REPO}/thirdparty-libraries/${PR_THIRDPARTY_COMMIT}/thirdparty.a"
+          LIBRARY_URL="${JFROG_URL%/}/artifactory/${REPO}/thirdparty-libraries/${THIRDPARTY_COMMIT}/thirdparty.a"
 
-          # Reuse the cached library only when the submodule SHA matches main.
-          if [[ "$PR_THIRDPARTY_COMMIT" == "$MAIN_THIRDPARTY_COMMIT" ]]; then
-            echo "Submodule SHA matches latest main. Checking JFrog cache..."
-            HTTP_CODE=$(curl --silent --show-error \
-              -H "Authorization: Bearer ${JFROG_TOKEN}" \
-              -w '%{http_code}' \
-              -o build/thirdparty.a \
-              "$LIBRARY_URL" || true)
+          echo "Checking JFrog for thirdparty.a at the exact submodule SHA..."
+          HTTP_CODE=$(curl --silent --show-error \\
+            -H "Authorization: Bearer ${JFROG_TOKEN}" \\
+            -w '%{http_code}' \\
+            -o build/thirdparty.a \\
+            "$LIBRARY_URL")
 
-            if [[ "$HTTP_CODE" == "200" && -s build/thirdparty.a ]]; then
-              echo "Matching static library found in JFrog. Reusing it."
-            elif [[ "$HTTP_CODE" == "404" ]]; then
-              echo "Matching library is missing from JFrog. Building it now."
-              rm -f build/thirdparty.a
-              gcc -c thirdparty/file2.c -o build/file2.o
-              ar rcs build/thirdparty.a build/file2.o
-              curl --fail --silent --show-error \
-                -H "Authorization: Bearer ${JFROG_TOKEN}" \
-                -T build/thirdparty.a \
-                "$LIBRARY_URL"
-            else
-              echo "ERROR: JFrog download failed (HTTP ${HTTP_CODE})." >&2
+          echo "JFrog HTTP Status: $HTTP_CODE"
+
+          if [[ "$HTTP_CODE" == "200" ]]; then
+            if [[ ! -s build/thirdparty.a ]]; then
+              echo "ERROR: JFrog returned HTTP 200 but the library is empty." >&2
               exit 1
             fi
-          else
-            echo "Submodule SHA differs from latest main. Building a new static library."
+
+            echo "Static library found in JFrog. Reusing it; no upload will be performed."
+
+          elif [[ "$HTTP_CODE" == "404" ]]; then
+            echo "Static library not found for this SHA. Building it now..."
+            rm -f build/thirdparty.a build/file2.o
+
             gcc -c thirdparty/file2.c -o build/file2.o
             ar rcs build/thirdparty.a build/file2.o
-            curl --fail --silent --show-error \
-              -H "Authorization: Bearer ${JFROG_TOKEN}" \
-              -T build/thirdparty.a \
+
+            test -s build/thirdparty.a
+
+            echo "Uploading newly built library to its SHA-based JFrog path..."
+            curl --fail --silent --show-error \\
+              -H "Authorization: Bearer ${JFROG_TOKEN}" \\
+              -T build/thirdparty.a \\
               "$LIBRARY_URL"
+
+            echo "New static library uploaded to JFrog."
+
+          else
+            echo "ERROR: Unexpected JFrog response HTTP ${HTTP_CODE}. Aborting without building or uploading." >&2
+            rm -f build/thirdparty.a
+            exit 1
           fi
 
           test -s build/thirdparty.a
           echo "Resolved library:"
           ls -lh build/thirdparty.a
-
       - name: Compile C Program
         shell: bash
         run: |
