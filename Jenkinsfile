@@ -265,66 +265,60 @@ PY
                                 git submodule update --init --recursive
 
                                 # Read the exact gitlink SHA recorded by this build's checkout.
-                                PR_THIRDPARTY_COMMIT=$(git ls-tree HEAD thirdparty | awk '{print $3}')
-                                if [ -z "$PR_THIRDPARTY_COMMIT" ]; then
-                                    echo "ERROR: Could not find thirdparty submodule entry in HEAD."
+                                THIRDPARTY_COMMIT=$(git ls-tree HEAD thirdparty | awk '{print $3}')
+                                if [ -z "$THIRDPARTY_COMMIT" ]; then
+                                    echo "ERROR: Could not find thirdparty submodule entry in HEAD." >&2
                                     exit 1
                                 fi
 
-                                # Fetch the latest main branch, then read its recorded submodule SHA.
-                                git fetch origin +refs/heads/main:refs/remotes/origin/main
-                                MAIN_THIRDPARTY_COMMIT=$(git ls-tree refs/remotes/origin/main thirdparty | awk '{print $3}')
-                                if [ -z "$MAIN_THIRDPARTY_COMMIT" ]; then
-                                    echo "ERROR: Could not find thirdparty submodule entry on origin/main."
-                                    exit 1
-                                fi
-
-                                echo "Build checkout thirdparty SHA: $PR_THIRDPARTY_COMMIT"
-                                echo "Latest main thirdparty SHA:    $MAIN_THIRDPARTY_COMMIT"
+                                echo "Build checkout thirdparty SHA: $THIRDPARTY_COMMIT"
 
                                 # Save the exact submodule commit for manifest generation.
-                                echo "$PR_THIRDPARTY_COMMIT" > thirdparty_commit.txt
+                                echo "$THIRDPARTY_COMMIT" > thirdparty_commit.txt
 
-                                LIBRARY_URL="$ARTIFACTORY_URL/$REPO/thirdparty-libraries/$PR_THIRDPARTY_COMMIT/thirdparty.a"
+                                # Keep the existing JFrog repository and folder structure unchanged.
+                                LIBRARY_URL="$ARTIFACTORY_URL/$REPO/thirdparty-libraries/$THIRDPARTY_COMMIT/thirdparty.a"
                                 mkdir -p build
                                 rm -f build/thirdparty.a
 
-                                # Reuse a matching library only when the submodule SHA matches main.
-                                if [ "$PR_THIRDPARTY_COMMIT" = "$MAIN_THIRDPARTY_COMMIT" ]; then
-                                    echo "Submodule SHA matches latest main. Checking JFrog for cached library..."
+                                echo "Checking JFrog for thirdparty.a at the exact submodule SHA..."
+                                HTTP_CODE=$(curl --silent --show-error \
+                                    -u "$ART_USER:$ART_PASS" \
+                                    -w '%{http_code}' \
+                                    -o build/thirdparty.a \
+                                    "$LIBRARY_URL")
 
-                                    HTTP_CODE=$(curl --silent --show-error \
-                                        -u "$ART_USER:$ART_PASS" \
-                                        -w '%{http_code}' \
-                                        -o build/thirdparty.a \
-                                        "$LIBRARY_URL" || true)
+                                echo "JFrog HTTP Status: $HTTP_CODE"
 
-                                    if [ "$HTTP_CODE" = "200" ] && [ -s build/thirdparty.a ]; then
-                                        echo "Matching static library found in JFrog. Reusing it."
-                                    elif [ "$HTTP_CODE" = "404" ]; then
-                                        echo "Matching library is missing from JFrog. Building it now."
-                                        rm -f build/thirdparty.a
-                                        gcc -c thirdparty/file2.c -o build/file2.o
-                                        ar rcs build/thirdparty.a build/file2.o
-                                        curl --fail --silent --show-error \
-                                            -u "$ART_USER:$ART_PASS" \
-                                            -T build/thirdparty.a \
-                                            "$LIBRARY_URL"
-                                        echo "New static library uploaded to JFrog."
-                                    else
-                                        echo "ERROR: JFrog download failed (HTTP $HTTP_CODE)." >&2
-                                        rm -f build/thirdparty.a
+                                if [ "$HTTP_CODE" = "200" ]; then
+                                    if [ ! -s build/thirdparty.a ]; then
+                                        echo "ERROR: JFrog returned HTTP 200 but the library is empty." >&2
                                         exit 1
                                     fi
-                                else
-                                    echo "Submodule SHA differs from latest main. Building a new static library."
+
+                                    echo "Static library found in JFrog. Reusing it; no upload will be performed."
+
+                                elif [ "$HTTP_CODE" = "404" ]; then
+                                    echo "Static library not found for this SHA. Building it now..."
+                                    rm -f build/thirdparty.a build/file2.o
+
                                     gcc -c thirdparty/file2.c -o build/file2.o
                                     ar rcs build/thirdparty.a build/file2.o
+
+                                    test -s build/thirdparty.a
+
+                                    echo "Uploading newly built library to its SHA-based JFrog path..."
                                     curl --fail --silent --show-error \
                                         -u "$ART_USER:$ART_PASS" \
                                         -T build/thirdparty.a \
                                         "$LIBRARY_URL"
+
                                     echo "New static library uploaded to JFrog."
+
+                                else
+                                    echo "ERROR: Unexpected JFrog response HTTP $HTTP_CODE. Aborting without building or uploading." >&2
+                                    rm -f build/thirdparty.a
+                                    exit 1
                                 fi
 
                                 test -s build/thirdparty.a
