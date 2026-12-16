@@ -74,10 +74,10 @@ jobs:
           LIBRARY_URL="${JFROG_URL%/}/artifactory/${REPO}/thirdparty-libraries/${THIRDPARTY_COMMIT}/thirdparty.a"
 
           echo "Checking JFrog for thirdparty.a at the exact submodule SHA..."
-          HTTP_CODE=$(curl --silent --show-error \\
-            -H "Authorization: Bearer ${JFROG_TOKEN}" \\
-            -w '%{http_code}' \\
-            -o build/thirdparty.a \\
+          HTTP_CODE=$(curl --silent --show-error \
+            -H "Authorization: Bearer ${JFROG_TOKEN}" \
+            -w '%{http_code}' \
+            -o build/thirdparty.a \
             "$LIBRARY_URL")
 
           echo "JFrog HTTP Status: $HTTP_CODE"
@@ -100,9 +100,9 @@ jobs:
             test -s build/thirdparty.a
 
             echo "Uploading newly built library to its SHA-based JFrog path..."
-            curl --fail --silent --show-error \\
-              -H "Authorization: Bearer ${JFROG_TOKEN}" \\
-              -T build/thirdparty.a \\
+            curl --fail --silent --show-error \
+              -H "Authorization: Bearer ${JFROG_TOKEN}" \
+              -T build/thirdparty.a \
               "$LIBRARY_URL"
 
             echo "New static library uploaded to JFrog."
